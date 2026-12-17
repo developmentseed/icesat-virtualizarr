@@ -1,4 +1,4 @@
-# icesat-vz: a virtual ATL06 cube
+# icesat-virtualizarr - Investigating ATL06 virtualization
 
 This builds an [Icechunk](https://icechunk.io) store of **virtual references** to ICESat-2 ATL06 (v007) granules at NSIDC. It uses [VirtualiZarr](https://virtualizarr.readthedocs.io) and copies no elevation data.
 
@@ -26,6 +26,21 @@ Both notebooks write out every step in their own cells and import nothing from `
 `notebooks/atl06_virtual_cube.ipynb` goes through everything with 21 granules (RGT 188, cycles 2–8, regions 10–12). It checks the cube against the source files and shows an update.
 
 `notebooks/atl06_track_selection.ipynb` builds the track index (123 kB for this cube) and selects by polygon and time window, reading only the chunks that can match. Set `ATL06_MIRROR` to read granules from a local copy, which must keep file times no newer than NSIDC's.
+
+### Running the notebooks on a JupyterHub (e.g. VEDA's hub)
+
+The notebooks run on any JupyterHub with Python 3.12 or newer, without this repo installed:
+
+- **Packages.** Each notebook's first cell pip-installs any pinned package the kernel is missing, using the kernel's own Python. If it installs something that was already imported, restart the kernel.
+- **Earthdata login.** The login cell tries `EARTHDATA_TOKEN` (or `EARTHDATA_USERNAME` / `EARTHDATA_PASSWORD`), then `~/.netrc`, then asks with `getpass`: a token, or blank for username and password. Secrets stay in kernel memory.
+
+Settings, all optional environment variables:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ATL06_ACCESS` | `https` (`local` if `ATL06_MIRROR` is set) | How chunks are read: `https` from anywhere, `s3` from AWS us-west-2 (where VEDA's hub runs; faster, and skips NSIDC's HTTPS redirect service), or `local` |
+| `ATL06_CUBE` | `../data/atl06_rgt0188.icechunk` | Where the cube notebook writes the store and the track notebook reads it |
+| `ATL06_MIRROR` | unset | A local copy of the granules, for `local` access |
 
 ## Use
 
