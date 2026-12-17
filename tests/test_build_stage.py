@@ -7,7 +7,7 @@ from icesat_vz.granules import Granule, parse_name
 from icesat_vz.index_store import create_index, staged_slots
 from icesat_vz.labels import BeamArrays
 
-SPEC = CubeSpec(cycles=(1, 2), rgts=(188,), regions=(12,), along_track=2500, chunk=500)
+SPEC = CubeSpec(cycles=(2, 3), rgts=(188,), regions=(12,), along_track=2500, chunk=500)
 
 
 def granule(name="ATL06_20190109190534_01880312_007_01.h5"):
