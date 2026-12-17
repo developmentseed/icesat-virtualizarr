@@ -293,3 +293,38 @@ def test_open_index_is_lazy():
     ds = open_index(repo.readonly_session("main"))
     assert ds["bounds"].dims == ("cycle", "rgt", "region", "beam", "chunk", "field")
     assert ds["bounds"].chunks is None
+
+
+def test_labels_without_samples_mark_track_unavailable():
+    repo = _repo_with_index()
+    labels = _labels(1_000_000, 2)
+    _stage(repo, 9, labels, np.full((1000, 3), np.nan))          # no centre beams: no samples
+    r = compact_index(repo)
+    assert r["paths_unavailable"] == [(188, 11)] and r["paths_built"] == 0
+    g = _index(repo)
+    box = g["track_box"][0, 1]
+    assert np.isnan(box[:2]).all() and np.isposinf(box[2])
+    assert np.isnan(g["track_segment"][0, 1]).all()
+    np.testing.assert_array_equal(g["bounds"][8, 0, 1], labels)
+
+
+def test_query_after_compaction_selects_sampleless_track():
+    from icesat_vz.geometry import square
+    from icesat_vz.query import select_chunks, track_intervals
+    repo = _repo_with_index()
+    _stage(repo, 9, _labels(1_000_000, 2), np.full((1000, 3), np.nan))
+    compact_index(repo)
+    index = open_index(repo.readonly_session("main"))
+    iv, unpathed = track_intervals(index, square(10.0, -40.0, 5))   # anywhere
+    assert unpathed == [(188, 11)]
+    hit = select_chunks(index, iv, unpathed)
+    assert hit.sel(cycle=9, rgt=188, region=11).values[:, :2].all()
+    assert int(hit.values.sum()) == 6 * 2
+
+
+def test_empty_granule_does_not_mark_track_unavailable():
+    repo = _repo_with_index()
+    _stage(repo, 9, np.full((6, 25, 4), -1, dtype=np.int64), np.full((1000, 3), np.nan))
+    r = compact_index(repo)
+    assert r["paths_unavailable"] == []
+    assert np.isnan(_index(repo)["track_box"][0, 1]).all()

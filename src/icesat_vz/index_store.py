@@ -160,7 +160,12 @@ def compact_index(repo: Repository, message: str = "Compact index") -> dict | No
     pathless tracks as always candidate. Unavailability is sticky: a track whose
     ``track_box`` radius is +inf never gets a path built or extended again, and is not
     listed again (``paths_unavailable`` holds only tracks newly made unavailable by
-    this call). Labels are compacted and staged chunks deleted regardless.
+    this call). A staged ``(rgt, region)`` that still has no path after merging (no
+    centre-beam samples, e.g. both centre beams missing) but whose staged labels hold
+    any non-fill value is marked unavailable the same way, so queries select all its
+    chunks; an all-fill (empty-granule) slot does not do this. Only tracks touched by
+    the staged slots are considered. Labels are compacted and staged chunks deleted
+    regardless.
 
     Returns ``{"slots", "blocks", "paths_built", "paths_extended", "paths_unavailable"}``,
     or None (no commit) if nothing is staged.
@@ -200,10 +205,13 @@ def compact_index(repo: Repository, message: str = "Compact index") -> dict | No
         existing = np.column_stack([a[ri, gi] for a in arrs])
         path, kind = merge_path(existing, [track_recent[ci, ri, gi] for ci in cis])
         if path is None:
-            continue
+            pathless = not np.isfinite(existing[:, 0]).any()
+            labelled = any((recent[ci, ri, gi] != FILL).any() for ci in cis)
+            if not (pathless and labelled):
+                continue
         out = np.full((ns, len(PFIELDS)), np.nan)
         box = (np.nan, np.nan, np.inf)
-        if len(path) > ns:
+        if path is None or len(path) > ns:  # labels but no samples, or overflow: unavailable
             unavailable.append((int(rgt_labels[ri]), int(region_labels[gi])))
         else:
             out[: len(path)] = path
