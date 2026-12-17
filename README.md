@@ -38,7 +38,7 @@ Settings, all optional environment variables:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `ATL06_ACCESS` | `https` (`local` if `ATL06_MIRROR` is set) | How chunks are read: `https` from anywhere, `s3` from AWS us-west-2 (where VEDA's hub runs; faster, and skips NSIDC's HTTPS redirect service), or `local` |
+| `ATL06_ACCESS` | `https` (`local` if `ATL06_MIRROR` is set) | How granules are fetched for parsing and chunks are read back: `https` from anywhere, `s3` from AWS us-west-2 (where VEDA's hub runs; faster, and skips NSIDC's HTTPS redirect service), or `local` (read-back only; building still fetches from NSIDC over HTTPS) |
 | `ATL06_CUBE` | `../data/atl06_rgt0188.icechunk` | Where the cube notebook writes the store and the track notebook reads it |
 | `ATL06_MIRROR` | unset | A local copy of the granules, for `local` access |
 
