@@ -37,10 +37,12 @@ def make_index(rgts=(188,), regions=(10,), cycles=(1, 2), beams=("gt2l",), n_chu
             "track_lon": (tdims, track["lon"]),
             "track_lat": (tdims, track["lat"]),
             "track_box": (("rgt", "region", "cap"), box),
+            "track_recent": (("cycle", "rgt", "region", "sample", "pfield"),
+                             np.full((nc, nr, ng, n_samples, len(PFIELDS)), np.nan)),
         },
         coords={"cycle": np.array(cycles, np.int16), "rgt": np.array(rgts, np.int16),
                 "region": np.array(regions, np.int16), "beam": list(beams), "field": list(FIELDS),
-                "cap": list(CAPS)},
+                "cap": list(CAPS), "pfield": list(PFIELDS)},
     )
 
 
@@ -134,79 +136,180 @@ def test_overlay_unstaged_slot_keeps_bounds():
     assert hit.values[0, 0, 0, 0, 0] and hit.values.sum() == 1
 
 
-def test_unpathed_staged_slot_selected():
-    seg, lon, lat = geodesic_track(55.8, -78.5, 180.0, 23)
-    idx = make_index(rgts=(188, 189), regions=(10, 12), cycles=(1, 2), paths={(188, 10): (seg, lon, lat)})
-    idx["bounds_recent"][0, 1, 1, 0, 0] = label(0, 9_999, 10, 11)     # cycle 1, (189, 12)
-    idx["bounds_recent"][0, 1, 1, 0, 1] = label(10_000, 19_999, 11, 12)
-    idx["bounds"][1, 1, 1, 0, 0] = label(0, 9_999, 100, 101)          # cycle 2, compacted earlier
-    iv, unpathed = query.track_intervals(idx, square(-20.0, 10.0, 5))  # far from everything
-    assert len(iv) == 0
-    assert unpathed == [(189, 12)]
+def staged_extension_index(n_samples=200):
+    """(188, 10) compacted over markers 0–22 (lat −78.5 … −79.5); cycle 2 staged with markers 16–45."""
+    seg, lon, lat = geodesic_track(55.8, -78.5, 180.0, 46)        # to ≈ lat −80.6
+    idx = make_index(cycles=(1, 2), n_chunks=2, n_samples=n_samples,
+                     paths={(188, 10): (seg[:23], lon[:23], lat[:23])})
+    idx["bounds"][0, 0, 0, 0, 0] = label(0, 5_999, 1, 2)
+    idx["bounds_recent"][1, 0, 0, 0, 0] = label(0, 7_999, 100, 101)
+    idx["bounds_recent"][1, 0, 0, 0, 1] = label(8_000, 11_249, 101, 102)
+    idx["track_recent"][1, 0, 0, :30] = np.column_stack([seg[16:], lon[16:], lat[16:]])
+    return idx
+
+
+def test_staged_extension_beyond_path_selected():
+    idx = staged_extension_index()
+    poly = square(55.8, -80.3, 10)                                   # beyond the compacted path and its cap
+    iv, unpathed = query.track_intervals(idx, poly)
+    assert len(iv) == 0 and unpathed == []                           # nothing staged → nothing
+    iv, unpathed = query.track_intervals(idx, poly, staged=[(1, 0, 0)])
+    assert len(iv) == 1 and unpathed == []
+    centre = seg_at(55.8, -78.5, 55.8, -80.3)
+    assert iv["first"][0] <= centre <= iv["last"][0]
     hit = query.select_chunks(idx, iv, unpathed)
-    assert hit.values.sum() == 3
-    assert hit.sel(cycle=1, rgt=189, region=12).values[0].tolist() == [True, True, False, False]
-    assert hit.sel(cycle=2, rgt=189, region=12).values[0, 0]
-    win = query.select_chunks(idx, iv, unpathed, start=np.datetime64(11 * NS_PER_DAY + 1, "ns"),
-                              end=np.datetime64(50 * NS_PER_DAY, "ns"))
-    assert win.values.sum() == 1 and win.sel(cycle=1, rgt=189, region=12).values[0, 1]
+    assert hit.values[1, 0, 0, 0].tolist() == [False, True] and hit.values.sum() == 1
+
+
+def test_staged_only_track_selected_via_samples():
+    seg, lon, lat = geodesic_track(55.8, -78.5, 180.0, 23)
+    idx = make_index(rgts=(188, 189), cycles=(1,), n_chunks=1)       # no paths, no boxes
+    idx["bounds_recent"][0, 1, 0, 0, 0] = label(0, 5_499, 1, 2)
+    idx["track_recent"][0, 1, 0, :23] = np.column_stack([seg, lon, lat])
+    iv, unpathed = query.track_intervals(idx, square(55.8, -79.0, 20), staged=[(0, 1, 0)])
+    assert unpathed == [] and list(iv["rgt"]) == [189]
+    assert query.select_chunks(idx, iv, unpathed).values[0, 1, 0, 0, 0]
+
+
+def test_staged_merge_overflow_is_unpathed():
+    idx = staged_extension_index(n_samples=30)                        # 23 ∪ 30 staged = 46 markers > 30
+    iv, unpathed = query.track_intervals(idx, square(-20.0, 10.0, 5), staged=[(1, 0, 0)])
+    assert len(iv) == 0 and unpathed == [(188, 10)]
+    assert query.select_chunks(idx, iv, unpathed).values.sum() == 3   # every non-fill chunk
 
 
 def test_unavailable_track_is_unpathed():
     idx = make_index(cycles=(1,))
     idx["track_box"][0, 0] = [np.nan, np.nan, np.inf]
     idx["bounds"][0, 0, 0, 0, 0] = label(0, 9_999, 1, 2)
-    iv, unpathed = query.track_intervals(idx, square(55.8, -79.0, 50))
+    iv, unpathed = query.track_intervals(idx, square(-20.0, 10.0, 5))  # far away: still a candidate
     assert len(iv) == 0 and unpathed == [(188, 10)]
-    assert query.select_chunks(idx, iv, unpathed).values[0, 0, 0, 0, 0]
+    hit = query.select_chunks(idx, iv, unpathed)
+    assert hit.values[0, 0, 0, 0].tolist() == [True, False, False, False]
+    late = query.select_chunks(idx, iv, unpathed, start=np.datetime64(3 * NS_PER_DAY, "ns"))
+    assert not late.values.any()
 
 
-def test_pathless_track_without_labels_is_ignored():
+def test_pathless_track_without_staging_is_ignored():
     idx = make_index(cycles=(1,))
+    idx["bounds"][0, 0, 0, 0, 0] = label(0, 9_999, 1, 2)
     iv, unpathed = query.track_intervals(idx, square(55.8, -79.0, 50))
     assert len(iv) == 0 and unpathed == []
 
 
-def test_no_miss_against_brute_force():
-    rng = np.random.default_rng(0)
-    n_seg, chunk, beams = 20_000, 1_000, (-3_300.0, 0.0, 3_300.0)
-    lon0, lat0, az0 = -100.0, -75.0, 30.0
-    d = np.arange(n_seg) * 20.0
-    clon, clat, back = GEOD.fwd(np.full(n_seg, lon0), np.full(n_seg, lat0), np.full(n_seg, az0), d)
-    az = np.asarray(back) + 180.0                               # forward azimuth at each segment
-    cycle_shift = (0.0, 2_000.0)                                # cycle 2 pointed 2 km off the RGT
-    pts = {}
-    for c, shift in enumerate(cycle_shift):
-        for b, off in enumerate(beams):
-            lo, la, _ = GEOD.fwd(clon, clat, az + 90.0, np.full(n_seg, off + shift))
-            pts[c, b] = (np.asarray(lo), np.asarray(la))
-    markers = np.arange(0, n_seg, TRACK_SPACING)
-    idx = make_index(cycles=(1, 2), beams=("gt1l", "gt2l", "gt3l"), n_chunks=n_seg // chunk,
-                     n_samples=len(markers), paths={(188, 10): (markers, clon[markers], clat[markers])})
-    bounds = idx["bounds"].values
-    for c in range(2):
-        for b in range(3):
-            for k in range(n_seg // chunk):
-                bounds[c, 0, 0, b, k] = label(k * chunk, (k + 1) * chunk - 1, c, c)
+def test_labels_read_only_for_selected_rgts(monkeypatch):
+    near = geodesic_track(55.8, -78.5, 180.0, 23)
+    far = geodesic_track(120.0, -70.0, 180.0, 23)
+    idx = make_index(rgts=(188, 189, 190, 191), cycles=(1,),
+                     paths={(188, 10): near, (189, 10): far})
+    idx["track_box"][2, 0] = [np.nan, np.nan, np.inf]                 # 190 unavailable; 191 empty
+    for r in range(4):
+        idx["bounds"][0, r, 0, 0, 0] = label(0, 9_999, 1, 2)
+    read = []
+    real = query._load_labels
 
-    n_nonempty = 0
-    for _ in range(30):
-        s = rng.integers(0, n_seg)
-        lon, lat, _ = GEOD.fwd(clon[s], clat[s], az[s] + 90.0, rng.uniform(-15_000, 15_000))
-        poly = square(float(lon), float(lat), rng.uniform(1, 30))
+    def spy(index, rgt_idx):
+        read.append(sorted(int(index.rgt.values[i]) for i in rgt_idx))
+        return real(index, rgt_idx)
+
+    monkeypatch.setattr(query, "_load_labels", spy)
+    iv, unpathed = query.track_intervals(idx, square(55.8, -79.0, 50))
+    assert read == []                                                 # stage 1 reads no labels
+    hit = query.select_chunks(idx, iv, unpathed)
+    assert read == [[188, 190]]
+    assert hit.values[0, :, 0, 0, 0].tolist() == [True, False, True, False]
+
+
+def _planar_track(kind: str):
+    """Centreline points, unit normals and arc-length segments (20 m) in a planar frame (metres)."""
+    step = 20.0
+    if kind == "straight":
+        y = np.arange(-200_000, 200_000, step)
+        p = np.column_stack([np.full(y.size, -60_000.0), y])
+        n = np.tile([1.0, 0.0], (y.size, 1))
+        return p, n
+    leg = np.arange(-100_000, 100_000, step)                          # hairpin: up x=40 km, back down x=60 km
+    theta = np.arange(np.pi, 0, -step / 10_000)
+    up = np.column_stack([np.full(leg.size, 40_000.0), leg])
+    turn = np.column_stack([50_000 + 10_000 * np.cos(theta), 100_000 + 10_000 * np.sin(theta)])
+    down = np.column_stack([np.full(leg.size, 60_000.0), leg[::-1]])
+    p = np.vstack([up, turn, down])
+    t = np.gradient(p, axis=0)
+    t /= np.linalg.norm(t, axis=1, keepdims=True)
+    return p, np.column_stack([t[:, 1], -t[:, 0]])
+
+
+def test_no_miss_against_brute_force():
+    """Selected chunks ⊇ brute force: random squares, tiny squares on a 7.3 km beam, the path end, a hairpin.
+
+    The 7.3 km beam (within the 7.5 km buffer, beyond the 7.04 km design maximum) sits
+    where the nearest marker can be sqrt(7.3² + 2.5²) = 7.7 km away, so it needs the
+    half-spacing slack. Squares past the last marker of the straight track hit only
+    segments after it, in chunk 22 (19,800–19,999), which needs the ±TRACK_SPACING padding.
+    """
+    rng = np.random.default_rng(0)
+    chunk = 900
+    offsets = ((-3_300.0, 0.0, 3_300.0), (700.0, 4_000.0, 7_300.0))   # cycle 2 pointed 4 km off the RGT
+    world = LocalMap(-100.0, -75.0)
+    tracks, pts, n_seg = {}, {}, {}
+    paths = {}
+    for r, kind in ((188, "straight"), (189, "hairpin")):
+        p, nrm = _planar_track(kind)
+        tracks[r] = (p, nrm)
+        n_seg[r] = len(p)
+        m = np.arange(0, len(p), TRACK_SPACING)
+        mlon, mlat = world.inverse(p[m, 0], p[m, 1])
+        paths[(r, 10)] = (m, np.asarray(mlon), np.asarray(mlat))
+        for c, offs in enumerate(offsets):
+            for b, off in enumerate(offs):
+                q = p + off * nrm
+                lo, la = world.inverse(q[:, 0], q[:, 1])
+                pts[r, c, b] = (np.asarray(lo), np.asarray(la))
+    nch = -(-max(n_seg.values()) // chunk)
+    idx = make_index(rgts=(188, 189), cycles=(1, 2), beams=("gt1l", "gt2l", "gt3l"), n_chunks=nch,
+                     n_samples=max(len(v[0]) for v in paths.values()), paths=paths)
+    bounds = idx["bounds"].values
+    for ri, r in enumerate((188, 189)):
+        for c in range(2):
+            for b in range(3):
+                for k in range(-(-n_seg[r] // chunk)):
+                    bounds[c, ri, 0, b, k] = label(k * chunk, min((k + 1) * chunk, n_seg[r]) - 1, c, c)
+
+    def square_at(r, s, lateral, size_km):
+        p, nrm = tracks[r]
+        q = p[s] + lateral * nrm[s]
+        lo, la = world.inverse(q[0], q[1])
+        return square(float(lo), float(la), size_km)
+
+    polys = []
+    for _ in range(30):                                               # random, near the straight track
+        polys.append(square_at(188, rng.integers(0, n_seg[188]), rng.uniform(-15_000, 15_000), rng.uniform(1, 30)))
+    for _ in range(20):                                               # tiny, on the 7.3 km beam
+        polys.append(square_at(188, rng.integers(0, n_seg[188]), 7_300 + rng.uniform(-100, 100), rng.uniform(0.2, 0.6)))
+    for _ in range(10):                                               # past the last marker (19,750)
+        polys.append(square_at(188, rng.integers(19_850, 19_990), rng.choice(np.ravel(offsets)) + rng.uniform(-200, 200),
+                                rng.uniform(0.6, 1.5)))
+    for _ in range(10):                                               # spanning both hairpin legs
+        polys.append(square_at(189, rng.integers(500, 9_500), 10_000 + rng.uniform(-2_000, 2_000), rng.uniform(26, 30)))
+
+    n_nonempty, n_twice, n_far_beam, n_end = 0, 0, 0, 0
+    for poly in polys:
         iv, unpathed = query.track_intervals(idx, poly)
-        hit = query.select_chunks(idx, iv, unpathed).values[:, 0, 0]
+        n_twice += (iv["rgt"] == 189).sum() >= 2
+        hit = query.select_chunks(idx, iv, unpathed).values[:, :, 0]
         ring = poly[:-1]
         cap = bounding_cap(ring[:, 0], ring[:, 1])
         local = LocalMap(cap[0], cap[1])
         path = Path(np.column_stack(local.forward(poly[:, 0], poly[:, 1])))
-        for (c, b), (plo, pla) in pts.items():
+        for (r, c, b), (plo, pla) in pts.items():
             inside = path.contains_points(np.column_stack(local.forward(plo, pla)))
-            brute = np.zeros(n_seg // chunk, bool)
+            brute = np.zeros(nch, bool)
             brute[np.unique(np.flatnonzero(inside) // chunk)] = True
             n_nonempty += brute.any()
-            assert not (brute & ~hit[c, b]).any(), f"missed chunks for square at {lon}, {lat}"
-    assert n_nonempty > 10
+            n_far_beam += brute.any() and (c, b) == (1, 2)
+            n_end += r == 188 and bool(brute[22])
+            assert not (brute & ~hit[c, (188, 189).index(r), b]).any(), f"missed chunks: rgt {r} cycle {c} beam {b}"
+    assert n_nonempty > 30 and n_twice >= 5 and n_far_beam >= 20 and n_end >= 10
 
 
 # ------------------------------------------------------------------ stage 3

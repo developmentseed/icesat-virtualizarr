@@ -129,12 +129,14 @@ def _staged_markers(samples: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray, 
     return segs, np.asarray(mlon), np.asarray(mlat)
 
 
-def _merge_path(existing: np.ndarray, samples: list[np.ndarray]) -> tuple[np.ndarray | None, str]:
+def merge_path(existing: np.ndarray, samples: list[np.ndarray]) -> tuple[np.ndarray | None, str]:
     """New path ``(m, 3)`` from ``existing`` (``(ns, 3)``, NaN rows ignored) plus staged markers.
 
     Existing markers keep their positions; markers missing from it are added at their
     staged median. Returns ``(path, kind)`` with kind ``"built"``, ``"extended"`` or
-    ``"unchanged"`` (path None).
+    ``"unchanged"`` (path None). Shared by ``compact_index`` and the query's staging
+    overlay (``query.track_intervals``), so both see the same path. Callers check
+    ``len(path)`` against ``n_samples`` (overflow → path unavailable).
     """
     old = existing[np.isfinite(existing[:, 0])]
     segs, lon, lat = _staged_markers(samples)
@@ -196,7 +198,7 @@ def compact_index(repo: Repository, message: str = "Compact index") -> dict | No
         if np.isposinf(box_arr[ri, gi, CAPS.index("radius_m")]):
             continue  # sticky: unavailable tracks stay pathless
         existing = np.column_stack([a[ri, gi] for a in arrs])
-        path, kind = _merge_path(existing, [track_recent[ci, ri, gi] for ci in cis])
+        path, kind = merge_path(existing, [track_recent[ci, ri, gi] for ci in cis])
         if path is None:
             continue
         out = np.full((ns, len(PFIELDS)), np.nan)
