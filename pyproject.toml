@@ -1,0 +1,36 @@
+[project]
+name = "icesat-vz"
+version = "0.1.0"
+description = "Virtual ATL06 cube: region-write granules into (cycle, rgt, region, beam, along_track) slots"
+readme = "README.md"
+authors = [
+    { name = "sharkinsspatial", email = "sharkinsgis@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "earthaccess>=1.0.0",
+    "earthaccess-auth[icechunk,obstore]>=0.4.0",
+    "h5netcdf>=1.9.0",
+    "h5py>=3.16.0",
+    "icechunk>=2.4.2",
+    "ipykernel>=7.4.0",
+    "jupyter>=1.1.1",
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+    "obstore>=0.12.1",
+    "pandas>=3.1.2",
+    "pyarrow>=26.0.1",
+    "pyproj>=3.8.0",
+    "virtualizarr>=2.8.0",
+    "xarray>=2026.12.0",
+    "zarr>=3.1",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.5,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

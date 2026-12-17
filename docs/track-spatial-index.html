@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Track-based spatial index</title>
+<meta name="claude:search" content="An illustrated explainer of indexing ICESat-2 ATL06 virtual data cubes by position along the reference ground track. An interactive diagram lets you slide a query box along a track and see which 10,000-segment chunks it selects in each repeat cycle. Diagrams compare the fixed segment_id numbering with the cube's packed along-track index and show the beam layout across the track. Bar charts compare measured chunk-selection precision and index size against an H3 cell index, with check results.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=Inter:wght@400;500;600&display=swap">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#dff1f7,#06222e);--ink:light-dark(#06222e,#dff1f7);--soft:light-dark(#3c5a66,#9cc3d1);
+--panel:light-dark(#ffffff,#0b2f3d);--rule:light-dark(#b8d6e0,#1d4a5b);
+--track:light-dark(#1f6f8b,#6fc3e0);--chunk:light-dark(#9cc7d6,#2a5d70);--chunk2:light-dark(#bcdbe5,#22505f);
+--gap:light-dark(#dff1f7,#06222e);--hot:#ff2e7e;--hotsoft:light-dark(#ffd3e3,#5a1733)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Space Grotesk",Inter,sans-serif;font-weight:600;line-height:1.08;margin:0}
+h1{font-size:clamp(32px,5vw,50px);max-width:20ch}
+h2{font-size:clamp(24px,3vw,32px);max-width:28ch}
+h3{font-size:18px}
+p{margin:0;max-width:68ch}
+.band{padding-block:clamp(28px,4vw,56px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto;display:grid;gap:20px}
+.lede{font-size:18px;color:var(--soft)}
+.panel{background:var(--panel);border-radius:10px;padding:clamp(12px,2vw,22px)}
+figure{margin:0;display:grid;gap:10px}
+figcaption{color:var(--soft);font-size:15px;max-width:80ch}
+svg{display:block;width:100%;height:auto}
+.scroll{overflow-x:auto}
+.controls{display:flex;flex-wrap:wrap;gap:10px 26px;align-items:center}
+.controls label{display:flex;gap:10px;align-items:center;font-size:15px}
+input[type=range]{width:min(260px,60vw);height:44px;accent-color:var(--hot)}
+input[type=range]:focus-visible{outline:2px solid var(--hot);outline-offset:2px}
+.out{font:600 15px "Space Grotesk",sans-serif}
+.stat{display:flex;flex-wrap:wrap;gap:8px 28px;align-items:baseline}
+.stat b{font:600 clamp(28px,4vw,40px)/1 "Space Grotesk",sans-serif;color:var(--hot)}
+.stat span{color:var(--soft);font-size:15px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:20px;align-items:start}
+.steps{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:14px}
+.steps li{background:var(--panel);border-radius:10px;padding:16px;display:grid;gap:6px;align-content:start}
+.steps li b{font:600 17px "Space Grotesk",sans-serif}
+.steps li .k{color:var(--hot);font:600 14px "Space Grotesk",sans-serif}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--rule);vertical-align:top}
+th{font-weight:600;color:var(--soft)}
+code{font:14px ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+.note{font-size:14px;color:var(--soft)}
+.checks{list-style:none;padding:0;margin:0;display:grid;gap:10px}
+.checks li{display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;align-items:start;background:var(--panel);border-radius:10px;padding:14px 16px}
+.pill{font:600 13px "Space Grotesk",sans-serif;padding:4px 10px;border-radius:99px;background:var(--hotsoft);color:var(--ink);white-space:nowrap}
+.dark{background:var(--ink);color:var(--bg)}
+.bars{display:grid;gap:14px;margin:14px 0}
+.bars .g{display:grid;gap:5px}
+.bars .t{font-size:14px;color:var(--soft)}
+.bar{display:grid;grid-template-columns:7.5em minmax(0,1fr) 4.2em;gap:8px;align-items:center;font-size:14px}
+.bar i{display:block;height:14px;border-radius:2px;background:var(--chunk)}
+.bar.hl i{background:var(--hot)}
+.bar b{font-weight:600;text-align:end}
+.dark p,.dark .lede{color:var(--bg)}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--soft)}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+
+<section class="band">
+  <div class="wrap">
+    <h1>Find chunks by where they sit on the track</h1>
+    <p class="lede">An ICESat-2 reference ground track (RGT) is a fixed path on the ground. ATL06's <code>segment_id</code> counts 20 m steps along it, the same in every cycle. If the cube records the <code>segment_id</code> where each 10,000-segment chunk starts, a spatial query becomes "which part of which track?", answered once, then an integer range check per chunk.</p>
+
+    <div class="panel">
+      <figure>
+        <div class="controls">
+          <label for="pos">Query position along track <input id="pos" type="range" min="0.08" max="0.92" step="0.005" value="0.42"></label>
+          <label for="wid">Query size <input id="wid" type="range" min="0.03" max="0.35" step="0.005" value="0.12"></label>
+          <span class="out" id="interval"></span>
+        </div>
+        <div class="scroll"><svg id="hero" role="img" aria-label="Top: a reference ground track with six beams and a pink query box; the part of the track inside the box is highlighted. Bottom: one row per cycle of chunks placed by segment_id; chunks overlapping the highlighted range are pink."></svg></div>
+        <div class="stat" id="stat"></div>
+        <figcaption>Top: the ground. Six beams run beside the RGT, drawn wider apart than they are. The query box covers part of the track, and that part is a <code>segment_id</code> interval. Bottom: beam gt1l in seven cycles. Each bar is one cube chunk, placed by the <code>segment_id</code>s it spans. Gaps (no valid fit) differ from cycle to cycle, so chunks begin at different places. Chunks that overlap the interval turn pink: those are the only ones read. Illustrative data, not real RGT 188 values.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section class="band dark">
+  <div class="wrap">
+    <h2>Two numberings of the same track</h2>
+    <p class="lede">The cube stores segments packed together: index <em>i</em> is the <em>i</em>-th segment with a valid fit. <code>segment_id</code> is fixed to the ground. Storing each chunk's starting <code>segment_id</code> connects the two.</p>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap">
+    <div class="panel scroll">
+      <figure>
+        <svg viewBox="0 0 900 360" role="img" aria-label="A segment_id axis fixed to the ground, with two cycles below it. Each cycle's chunks start at different segment_ids because the data start and gaps differ. Dashed lines carry each chunk start up to the ground axis. A query interval on the ground axis selects chunks 2 and 3 in cycle 2, and chunks 2 and 3 in cycle 6, which cover different along-track indexes.">
+          <defs>
+            <marker id="up" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+          </defs>
+          <g font-family="Inter,sans-serif" font-size="13" fill="currentColor">
+            <text x="20" y="34" font-weight="600">Ground: segment_id along the RGT (fixed, every cycle)</text>
+            <rect x="420" y="50" width="150" height="20" fill="#ff2e7e" opacity=".25"/>
+            <line x1="60" y1="60" x2="860" y2="60" stroke="currentColor" stroke-width="2"/>
+            <g text-anchor="middle" font-size="12">
+              <line x1="60" y1="54" x2="60" y2="66" stroke="currentColor"/><text x="60" y="88">1,560,000</text>
+              <line x1="190" y1="54" x2="190" y2="66" stroke="currentColor"/><text x="190" y="88">1,570,000</text>
+              <line x1="320" y1="54" x2="320" y2="66" stroke="currentColor"/><text x="320" y="88">1,580,000</text>
+              <line x1="450" y1="54" x2="450" y2="66" stroke="currentColor"/><text x="450" y="88">1,590,000</text>
+              <line x1="580" y1="54" x2="580" y2="66" stroke="currentColor"/><text x="580" y="88">1,600,000</text>
+              <line x1="710" y1="54" x2="710" y2="66" stroke="currentColor"/><text x="710" y="88">1,610,000</text>
+              <line x1="840" y1="54" x2="840" y2="66" stroke="currentColor"/><text x="840" y="88">1,620,000</text>
+              </g>
+            <text x="495" y="44" text-anchor="middle" fill="#ff2e7e" font-weight="600">query interval</text>
+
+            <!-- cycle 2: valid 60-300, gap 300-340, valid 340-860; chunk starts 60,190,360,490,620,750 -->
+            <text x="20" y="150" font-weight="600">Cycle 2, gt1l</text>
+            <g stroke="currentColor" stroke-dasharray="3 4" opacity=".55">
+              <line x1="60" y1="160" x2="60" y2="72"/><line x1="190" y1="160" x2="190" y2="72"/><line x1="360" y1="160" x2="360" y2="72"/>
+              <line x1="490" y1="160" x2="490" y2="72"/><line x1="620" y1="160" x2="620" y2="72"/><line x1="750" y1="160" x2="750" y2="72"/>
+            </g>
+            <rect x="60" y="162" width="130" height="26" fill="currentColor" opacity=".35"/>
+            <rect x="190" y="162" width="170" height="26" fill="currentColor" opacity=".22"/>
+            <rect x="360" y="162" width="130" height="26" fill="#ff2e7e"/>
+            <rect x="490" y="162" width="130" height="26" fill="#ff2e7e" opacity=".75"/>
+            <rect x="620" y="162" width="130" height="26" fill="currentColor" opacity=".22"/>
+            <rect x="750" y="162" width="110" height="26" fill="currentColor" opacity=".35"/>
+            <rect x="300" y="162" width="40" height="26" fill="var(--panel)"/>
+            <text x="320" y="206" text-anchor="middle" font-size="12">gap</text>
+            <g font-size="12" text-anchor="middle">
+              <text x="125" y="226">chunk 0</text><text x="260" y="226">chunk 1</text><text x="425" y="226" font-weight="600">chunk 2</text>
+              <text x="555" y="226" font-weight="600">chunk 3</text><text x="685" y="226">chunk 4</text><text x="805" y="226">chunk 5</text>
+            </g>
+
+            <!-- cycle 6: starts 110, gap 520-600; chunk starts 110,240,370,500,710,840 -->
+            <text x="20" y="268" font-weight="600">Cycle 6, gt1l</text>
+            <g stroke="currentColor" stroke-dasharray="3 4" opacity=".3">
+              <line x1="110" y1="278" x2="110" y2="236"/><line x1="370" y1="278" x2="370" y2="236"/><line x1="500" y1="278" x2="500" y2="236"/><line x1="710" y1="278" x2="710" y2="236"/>
+            </g>
+            <rect x="110" y="280" width="130" height="26" fill="currentColor" opacity=".35"/>
+            <rect x="240" y="280" width="130" height="26" fill="currentColor" opacity=".22"/>
+            <rect x="370" y="280" width="130" height="26" fill="#ff2e7e"/>
+            <rect x="500" y="280" width="210" height="26" fill="#ff2e7e" opacity=".75"/>
+            <rect x="710" y="280" width="130" height="26" fill="currentColor" opacity=".35"/>
+            <rect x="520" y="280" width="80" height="26" fill="var(--panel)"/>
+            <text x="560" y="324" text-anchor="middle" font-size="12">gap</text>
+            <g font-size="12" text-anchor="middle">
+              <text x="175" y="344">chunk 0</text><text x="305" y="344">chunk 1</text><text x="435" y="344" font-weight="600">chunk 2</text>
+              <text x="655" y="344" font-weight="600">chunk 3</text><text x="775" y="344">chunk 4</text>
+            </g>
+          </g>
+        </svg>
+        <figcaption>Every chunk holds 10,000 valid segments, but the ground it covers depends on where data starts and where the gaps are. Cycle 6 starts later and has its gap elsewhere, so its chunk 3 is longer on the ground. The dashed lines are what the index stores: one starting <code>segment_id</code> per chunk. A chunk ends where the next one starts. The same query picks along-track indexes 20,000–39,999 in both cycles here, but in general the indexes differ while the ground stays the same.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap">
+    <h2>A query runs in two steps, and only the second depends on the cycle</h2>
+    <ol class="steps">
+      <li><span class="k">Once per query</span><b>Polygon → track intervals</b><p>Intersect the polygon with each RGT's fixed path, widened enough to catch every beam. The result is a short list of <code>(rgt, first segment_id, last segment_id)</code>.</p></li>
+      <li><span class="k">Per slot, integers only</span><b>Intervals → chunks</b><p>In each <code>(cycle, rgt, region, beam)</code> slot, keep the chunks whose <code>[first, last]</code> <code>segment_id</code> range overlaps an interval. Add a time window by first selecting slots with <code>t_start</code>/<code>t_end</code>.</p></li>
+      <li><span class="k">Reads</span><b>Load those chunks</b><p>Read <code>latitude</code>, <code>longitude</code>, <code>delta_time</code> and the variables you want, only for the selected chunks.</p></li>
+      <li><span class="k">Exact</span><b>Mask on real positions</b><p>Keep points inside the polygon and time window. Chunk selection only has to be a superset, never exact.</p></li>
+    </ol>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap two">
+    <div class="panel">
+      <figure>
+        <svg viewBox="0 0 520 250" role="img" aria-label="Cross-section across the track: three beam pairs, the centre pair on the reference ground track and the others about 3.3 km to each side, beams within a pair about 90 m apart. A pink bracket shows the buffer needed to catch every beam.">
+          <g font-family="Inter,sans-serif" font-size="13" fill="currentColor">
+            <line x1="30" y1="150" x2="490" y2="150" stroke="currentColor" stroke-width="1.5"/>
+            <g text-anchor="middle" font-size="12">
+              <line x1="80" y1="145" x2="80" y2="155" stroke="currentColor"/><text x="80" y="172">−3.3 km</text>
+              <line x1="260" y1="145" x2="260" y2="155" stroke="currentColor"/><text x="260" y="172">RGT</text>
+              <line x1="440" y1="145" x2="440" y2="155" stroke="currentColor"/><text x="440" y="172">+3.3 km</text>
+            </g>
+            <line x1="260" y1="40" x2="260" y2="150" stroke="currentColor" stroke-dasharray="4 4" opacity=".5"/>
+            <g fill="var(--track)">
+              <rect x="74" y="70" width="5" height="80"/><rect x="82" y="70" width="5" height="80"/>
+              <rect x="254" y="70" width="5" height="80"/><rect x="262" y="70" width="5" height="80"/>
+              <rect x="434" y="70" width="5" height="80"/><rect x="442" y="70" width="5" height="80"/>
+            </g>
+            <g text-anchor="middle" font-size="12">
+              <text x="81" y="62">gt1l gt1r</text><text x="261" y="62">gt2l gt2r</text><text x="441" y="62">gt3l gt3r</text>
+            </g>
+            <text x="300" y="110" font-size="12">~90 m within a pair</text>
+            <path d="M50 200 L50 210 L470 210 L470 200" fill="none" stroke="#ff2e7e" stroke-width="2.5"/>
+            <text x="260" y="232" text-anchor="middle" fill="#ff2e7e" font-weight="600">measured: |y_atc| ≤ 3.44 km nominal, 7.04 km in off-pointed passes</text>
+          </g>
+        </svg>
+        <figcaption>Across the track, measured on RGT 188. In cycles 3, 5, 6, 7 and 8 every beam sits within 3.44 km of the RGT, and a given beam repeats to within 42 m. Cycle 2, before repeat-track pointing began, and the cycle 4 pass of 10 July 2019 are shifted by up to 2.7 km, putting outer beams up to 7.04 km off. A buffer must cover the worst pass, or the index stores each slot's own <code>y_atc</code> range (two numbers per beam).</figcaption>
+      </figure>
+    </div>
+    <div class="panel">
+      <h3>What the index stores</h3>
+      <table class="stack">
+        <thead><tr><th>Piece</th><th>Shape</th><th>Size</th></tr></thead>
+        <tbody>
+          <tr><td><code>chunk_segment_range</code></td><td><code>(cycle, rgt, region, beam, chunk, 2)</code> int32, a dense array in the cube</td><td>2 integers per chunk (first, last)</td></tr>
+          <tr><td>RGT geometry</td><td><code>(rgt, sample) → segment_id, x, y</code> every 5 km, in a polar projection near the poles</td><td>about 8,000 rows per RGT; 1,387 RGTs, shared by every cycle</td></tr>
+          <tr><td>Slot times (already in the cube)</td><td><code>t_start</code>, <code>t_end</code> per <code>(cycle, rgt, region)</code></td><td>2 values per granule</td></tr>
+        </tbody>
+      </table>
+      <p class="note" style="margin-top:12px">Chunk ranges are read from <code>segment_id</code> while each granule is in memory during the build: no extra download. Storing <code>last</code> as well as <code>first</code> costs one more integer, but stops a chunk from claiming the gap after it (a third of chunks here span a data gap) and bounds each beam's final chunk. The RGT geometry can come from NSIDC's published track files, or be derived from the data itself (the centre pair of any cycle), which keeps everything inside the store.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band dark">
+  <div class="wrap">
+    <h2>Measured against H3: similar precision, a fraction of the index</h2>
+    <p class="lede">I sent 360 random square queries (10, 50 and 200 km) at the RGT 188 cube: 7.43 million segments, 806 chunks. Both indexes found every chunk that holds a point inside the box. They differ in how many extra chunks they read, how big the index is, and how it stays correct when a slot is rewritten.</p>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap two">
+    <div class="panel">
+      <h3>Extra chunks read, beyond those that hold a point in the box</h3>
+      <div class="bars" id="bars"></div>
+      <p class="note">Lower is better. 0 misses for every method in all 360 queries. The track index used a 3.6 km buffer; with 7.2 km it reads 1–4 percentage points more.</p>
+    </div>
+    <div class="panel">
+      <h3>Index rows for these 806 chunks</h3>
+      <div class="bars" id="size"></div>
+      <p class="note">H3 rows are (cell, chunk) pairs and grow with every cycle. Track rows are one per chunk, plus geometry that is written once and shared by every cycle: 901 rows here.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap">
+    <h2>Where each one costs you</h2>
+    <div class="panel">
+      <table class="stack">
+        <thead><tr><th></th><th>RGT + chunk segment range</th><th>H3 cell → chunk</th></tr></thead>
+        <tbody>
+          <tr><td>Stored per chunk</td><td>2 integers</td><td>14 rows (res 5), 39 (res 6), 89 (res 7)</td></tr>
+          <tr><td>Whole mission, rough</td><td>about 17 M chunks × 8 bytes ≈ 140 MB, plus geometry 30–130 MB</td><td>about 0.25–1.5 billion rows, 3–18 GB before compression</td></tr>
+          <tr><td>Where it lives</td><td>a dense array with the cube's own dimensions; replacing a slot overwrites its row in the same commit</td><td>a ragged table outside the array model; replacing a slot means finding and deleting its rows</td></tr>
+          <tr><td>Build cost</td><td>read <code>segment_id</code> once per beam (already in memory)</td><td>hash every segment's latitude and longitude to a cell</td></tr>
+          <tr><td>Query cost</td><td>polygon ∩ RGT geometry once, then integer comparisons on every slot</td><td>polygon → cells + one ring, then look up every cell</td></tr>
+          <tr><td>Precision</td><td>close to H3 res 6 (a little worse on 10 km boxes); limited by 200 km chunks and by intervals that cover all six beams</td><td>res 7 reads 5–16 percentage points fewer extra chunks than the track index; res 5 reads the most</td></tr>
+          <tr><td>Repeat-track alignment</td><td>yes, the same <code>segment_id</code> range is the same ground every cycle</td><td>no</td></tr>
+          <tr><td>Needs care with</td><td>off-pointed passes (buffer or per-slot <code>y_atc</code>), geometry near the poles (project it), polygons crossing a track twice (several intervals)</td><td>choosing a resolution; keeping the table in step with slot rewrites</td></tr>
+          <tr><td>Knows about ICESat-2</td><td>yes: depends on RGTs and <code>segment_id</code></td><td>no: works for any points</td></tr>
+        </tbody>
+      </table>
+      <p class="note" style="margin-top:12px">Whole-mission figures scale this cube's 6.4 chunks per beam to CMR's 448,704 ATL06 v007 granules, so treat them as order of magnitude only. Both indexes are capped by chunk size: 10,000 segments cover a median 200 km of track (p95 462 km, where chunks span gaps), so neither can select finer than that.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap">
+    <h2>The three checks pass</h2>
+    <p>On the RGT 188 cube: cycles 2–8, regions 10–12 (Antarctica, 67° S to 88° S), 126 beams, 7.43 million segments, all read through the store.</p>
+    <ul class="checks">
+      <li><span class="pill">Pass</span><div><b><code>segment_id</code> only increases within each beam</b><p>0 decreases or repeats in 126 beams. 99.4% of steps are +1; the largest jump is 16,656 segments, a 333 km gap with no valid fit.</p></div></li>
+      <li><span class="pill">Pass, with a caveat</span><div><b>The same <code>segment_id</code> is the same place every cycle</b><p>Along the track it is exact: <code>x_atc</code> differs by 0.0 m between cycles. A fixed track sampled every 5 km predicts every position along track to within 47 m. Across the track, repeat-pointed cycles agree within 42 m, but cycles 2 and 4 are off by up to 2.7 km (outer beams 7.04 km from the RGT).</p></div></li>
+      <li><span class="pill">Pass</span><div><b>Chunk ranges don't overlap</b><p>For all 680 inner chunk boundaries, a chunk's last <code>segment_id</code> is below the next chunk's first. Storing both first and last bounds the final chunk too.</p></div></li>
+    </ul>
+  </div>
+</section>
+
+<script>
+{
+const svg = document.getElementById('hero');
+const pos = document.getElementById('pos'), wid = document.getElementById('wid');
+const out = document.getElementById('interval'), stat = document.getElementById('stat');
+const S0 = 1560000, S = 150000, CHUNK = 10000;
+const cycles = [2, 3, 4, 5, 6, 7, 8];
+
+// Deterministic pseudo-random numbers so every viewer sees the same picture.
+function rng(seed) { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+
+// Valid-segment intervals and chunk boundaries for one cycle (illustrative).
+function makeCycle(c) {
+  const r = rng(c * 7919 + 17);
+  const start = Math.round(500 + r() * 4000), end = Math.round(S - 500 - r() * 4000);
+  const gaps = [];
+  const ng = 1 + Math.floor(r() * 3);
+  for (let i = 0; i < ng; i++) {
+    const g0 = Math.round(start + 8000 + r() * (end - start - 20000));
+    gaps.push([g0, g0 + Math.round(1500 + r() * 9000)]);
+  }
+  gaps.sort((a, b) => a[0] - b[0]);
+  const valid = []; let cur = start;
+  for (const [g0, g1] of gaps) { if (g0 > cur) valid.push([cur, g0]); cur = Math.max(cur, g1); }
+  if (end > cur) valid.push([cur, end]);
+  // Walk valid segments, cutting a chunk every 10,000.
+  const chunks = []; let need = CHUNK, cs = valid[0][0];
+  for (const [a, b] of valid) {
+    let p = a;
+    while (b - p >= need) { p += need; chunks.push([cs, p]); cs = p; need = CHUNK; }
+    need -= (b - p);
+    if (need > 0 && valid[valid.length - 1][1] === b) chunks.push([cs, b]);
+  }
+  for (let i = 0; i < chunks.length - 1; i++) if (chunks[i][0] === chunks[i][1]) chunks.splice(i, 1);
+  // Advance the next chunk start past a gap, so a start is always a real segment.
+  for (let i = 1; i < chunks.length; i++) for (const [g0, g1] of gaps) if (chunks[i][0] >= g0 && chunks[i][0] < g1) chunks[i][0] = g1;
+  return { c, valid, gaps, chunks };
+}
+const data = cycles.map(makeCycle);
+
+const NS = 'http://www.w3.org/2000/svg';
+function el(tag, attrs, text) { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; }
+const fmt = n => Math.round(n).toLocaleString('en-US');
+
+function draw() {
+  const W = Math.max(svg.clientWidth, 560);
+  const L = 74, R = 16, groundH = 190, rowH = 26, top = 30;
+  const H = groundH + 40 + cycles.length * rowH + 30;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.replaceChildren();
+  const pw = W - L - R;
+  const xs = s => L + (s / S) * pw;
+  // Track centre line: a gentle curve, as a polar track bends toward its turning latitude.
+  const ty = s => top + 70 + 40 * Math.sin((s / S) * Math.PI * 1.1 - 0.4);
+  const slope = s => (40 * Math.PI * 1.1 / S) * Math.cos((s / S) * Math.PI * 1.1 - 0.4) * (S / pw);
+  const offsets = [-34, -29, -3, 3, 29, 34]; // beams, exaggerated cross-track spacing
+  const beamPt = (s, o) => { const x = xs(s), y = ty(s), k = slope(s), n = Math.hypot(1, k); return [x - (k / n) * o, y + (1 / n) * o]; };
+
+  // Query box: a rectangle tilted against the track, centred on it.
+  const qc = +pos.value * S, qw = +wid.value * S;
+  const cx = xs(qc), cy = ty(qc), hw = (qw / S) * pw / 2, hh = 58, ang = -0.5;
+  const corner = (u, v) => [cx + u * Math.cos(ang) - v * Math.sin(ang), cy + u * Math.sin(ang) + v * Math.cos(ang)];
+  const poly = [corner(-hw, -hh), corner(hw, -hh), corner(hw, hh), corner(-hw, hh)];
+  const inside = ([x, y]) => { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const [xi, yi] = poly[i], [xj, yj] = poly[j]; if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) c = !c; } return c; };
+
+  // Step 1: which segment_ids of any beam fall inside the polygon → one interval.
+  let lo = Infinity, hi = -Infinity;
+  for (let s = 0; s <= S; s += 100) for (const o of offsets) if (inside(beamPt(s, o))) { lo = Math.min(lo, s); hi = Math.max(hi, s); }
+  const hit = lo <= hi;
+
+  // Ground: beams, RGT, query box, interval.
+  const g = el('g', { 'font-family': 'Inter,sans-serif', 'font-size': 12, fill: 'currentColor' });
+  svg.append(g);
+  g.append(el('text', { x: 0, y: 16, 'font-weight': 600, 'font-size': 13 }, 'Ground'));
+  for (const o of offsets) {
+    let d = ''; for (let s = 0; s <= S; s += 1500) { const [x, y] = beamPt(s, o); d += (d ? 'L' : 'M') + x.toFixed(1) + ' ' + y.toFixed(1); }
+    g.append(el('path', { d, fill: 'none', stroke: 'var(--track)', 'stroke-width': 2 }));
+  }
+  let d = ''; for (let s = 0; s <= S; s += 1500) d += (d ? 'L' : 'M') + xs(s).toFixed(1) + ' ' + ty(s).toFixed(1);
+  g.append(el('path', { d, fill: 'none', stroke: 'currentColor', 'stroke-width': 1, 'stroke-dasharray': '5 5', opacity: .6 }));
+  g.append(el('text', { x: xs(S * 0.02), y: ty(S * 0.02) - 44 }, 'RGT 188 and its six beams (spacing exaggerated)'));
+  g.append(el('polygon', { points: poly.map(p => p.map(v => v.toFixed(1)).join(',')).join(' '), fill: '#ff2e7e', 'fill-opacity': .14, stroke: '#ff2e7e', 'stroke-width': 2 }));
+  if (hit) {
+    let dh = ''; for (let s = lo; s <= hi; s += 200) dh += (dh ? 'L' : 'M') + xs(s).toFixed(1) + ' ' + ty(s).toFixed(1);
+    g.append(el('path', { d: dh, fill: 'none', stroke: '#ff2e7e', 'stroke-width': 6, 'stroke-linecap': 'round' }));
+  }
+
+  // segment_id axis under the ground view.
+  const ay = groundH;
+  g.append(el('line', { x1: L, x2: W - R, y1: ay, y2: ay, stroke: 'currentColor' }));
+  g.append(el('text', { x: 0, y: ay + 4, 'font-size': 12 }, 'segment_id'));
+  for (let s = 0; s <= S; s += 25000) {
+    g.append(el('line', { x1: xs(s), x2: xs(s), y1: ay - 4, y2: ay + 4, stroke: 'currentColor' }));
+    g.append(el('text', { x: xs(s), y: ay + 18, 'text-anchor': s === 0 ? 'start' : s === S ? 'end' : 'middle', 'font-size': 11 }, fmt(S0 + s)));
+  }
+  if (hit) {
+    g.append(el('rect', { x: xs(lo), y: ay + 26, width: Math.max(2, xs(hi) - xs(lo)), height: cycles.length * rowH + 14, fill: '#ff2e7e', 'fill-opacity': .1 }));
+    for (const s of [lo, hi]) g.append(el('line', { x1: xs(s), x2: xs(s), y1: ty(s), y2: ay + 26 + cycles.length * rowH + 14, stroke: '#ff2e7e', 'stroke-width': 1.5, 'stroke-dasharray': '4 3' }));
+  }
+
+  // Chunk rows, one per cycle.
+  let read = 0, total = 0;
+  data.forEach((cyc, i) => {
+    const y = ay + 34 + i * rowH;
+    g.append(el('text', { x: 0, y: y + 13, 'font-size': 12 }, `cycle ${cyc.c}`));
+    cyc.chunks.forEach(([a, b], k) => {
+      total++;
+      const on = hit && a <= hi && b >= lo;
+      if (on) read++;
+      g.append(el('rect', { x: xs(a) + 1, y, width: Math.max(1, xs(b) - xs(a) - 2), height: rowH - 8, rx: 2,
+        fill: on ? '#ff2e7e' : (k % 2 ? 'var(--chunk)' : 'var(--chunk2)') }));
+    });
+    for (const [g0, g1] of cyc.gaps) g.append(el('rect', { x: xs(g0), y: y + 6, width: Math.max(1, xs(g1) - xs(g0)), height: rowH - 20, fill: 'var(--panel)' }));
+  });
+  g.append(el('text', { x: L, y: H - 6, 'font-size': 12 }, 'Chunks of gt1l by segment_id (white notches are gaps with no valid fit)'));
+
+  out.textContent = hit ? `Interval: segment_id ${fmt(S0 + lo)} – ${fmt(S0 + hi)}` : 'The query box misses the track';
+  stat.innerHTML = `<b>${read}</b><span>of ${total} chunks read for this beam across ${cycles.length} cycles (${Math.round(100 * read / total)}%). The other five beams select almost the same ranges.</span>`;
+}
+const extra = [
+  ['10 km box', [['Track', 35.7], ['H3 res 5', 49.5], ['H3 res 6', 28.7], ['H3 res 7', 20.1]]],
+  ['50 km box', [['Track', 12.0], ['H3 res 5', 26.5], ['H3 res 6', 9.2], ['H3 res 7', 3.9]]],
+  ['200 km box', [['Track', 6.2], ['H3 res 5', 16.9], ['H3 res 6', 6.3], ['H3 res 7', 1.0]]],
+];
+const row = (name, v, max, txt) => `<div class="bar${name === 'Track' ? ' hl' : ''}"><span>${name}</span><i style="width:${Math.max(1, 100 * v / max)}%"></i><b>${txt}</b></div>`;
+document.getElementById('bars').innerHTML = extra.map(([t, r]) =>
+  `<div class="g"><span class="t">${t}</span>${r.map(([n, v]) => row(n, v, 50, v.toFixed(0) + '%')).join('')}</div>`).join('');
+const sizes = [['Track', 1612], ['H3 res 5', 11435], ['H3 res 6', 31314], ['H3 res 7', 72040]];
+document.getElementById('size').innerHTML = `<div class="g">${sizes.map(([n, v]) => row(n, v, 72040, v.toLocaleString('en-US'))).join('')}</div>`;
+const ro = new ResizeObserver(draw); ro.observe(svg);
+pos.addEventListener('input', draw); wid.addEventListener('input', draw);
+draw();
+}
+</script>
+</body>
+</html>
