@@ -11,6 +11,8 @@ import xarray as xr
 from .auth import create_repo, http_store
 from .cube import CubeSpec, create_cube, write_granule
 from .granules import Granule, deduplicate, parse_name
+from .index_store import n_samples, stage_slot
+from .labels import centre_samples, chunk_labels, read_beam_arrays
 from .parse import fetch_granule, open_granule, read_sc_orient
 
 
@@ -23,13 +25,16 @@ class WriteResult:
 
 def _parse(granule: Granule, store, subgroups):
     with fetch_granule(granule, store) as (registry, reader):
-        return open_granule(granule, registry, subgroups, reader=reader), read_sc_orient(granule, registry, reader)
+        parsed = open_granule(granule, registry, subgroups, reader=reader)
+        orient = read_sc_orient(granule, registry, reader)
+        arrays = read_beam_arrays(granule.url, registry, reader)
+        return parsed, orient, arrays
 
 
 def build_cube(path: str, spec: CubeSpec, reference: Granule, token: str) -> icechunk.Repository:
     """Create the repo and commit an empty template. ``reference`` supplies codecs and attributes."""
     store = http_store(token)
-    parsed, _ = _parse(reference, store, spec.subgroups)
+    parsed, _, _ = _parse(reference, store, spec.subgroups)
     ref = {
         sub: next(ds for ds in parsed[sub].values() if ds is not None)
         for sub in spec.subgroups
@@ -71,8 +76,11 @@ def add_granules(
                 results.append(WriteResult(g.name, "skipped"))
                 continue
         t0 = time.perf_counter()
-        parsed, orient = _parse(g, store, spec.subgroups)
+        parsed, orient, arrays = _parse(g, store, spec.subgroups)
         write_granule(session, spec, g, parsed, orient)
+        stage_slot(session, spec, g,
+                   chunk_labels(arrays, spec.beams, spec.along_track // spec.chunk, spec.chunk),
+                   centre_samples(arrays, n_samples(spec)))
         results.append(WriteResult(g.name, "replaced" if current else "written",
                                    time.perf_counter() - t0))
     if any(r.action != "skipped" for r in results):
