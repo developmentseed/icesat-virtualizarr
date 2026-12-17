@@ -87,9 +87,9 @@ def _labels(first_segment, n_chunks_used):
     return out
 
 
-def _samples(shift=0.0, n=5):
+def _samples(shift=0.0, n=5, start=1_000_000):
     out = np.full((1000, 3), np.nan)
-    seg = 1_000_000 + 250 * np.arange(n)
+    seg = start + 250 * np.arange(n)
     out[:n] = np.column_stack([seg, -45.0 + 0.01 * np.arange(n) + shift, 70.0 + 0.02 * np.arange(n) + shift])
     return out
 
@@ -102,9 +102,9 @@ def _repo_with_index():
     return repo
 
 
-def _stage(repo, cycle, labels, samples):
+def _stage(repo, cycle, labels, samples, rgt=188):
     s = repo.writable_session("main")
-    stage_slot(s, SPEC, _granule(cycle), labels, samples)
+    stage_slot(s, SPEC, _granule(cycle, rgt=rgt), labels, samples)
     s.commit(f"stage {cycle}")
 
 
@@ -119,7 +119,8 @@ def test_stage_then_compact_moves_rows_to_block():
     s = repo.readonly_session("main")
     assert staged_slots(s) == [(8, 0, 1)]
     result = compact_index(repo)
-    assert result == {"slots": 1, "blocks": 1, "paths_built": 1}
+    assert result == {"slots": 1, "blocks": 1, "paths_built": 1, "paths_extended": 0,
+                      "paths_unavailable": []}
     g = _index(repo)
     np.testing.assert_array_equal(g["bounds"][8, 0, 1], labels)
     assert staged_slots(repo.readonly_session("main")) == []
@@ -152,7 +153,8 @@ def test_replace_shorter_granule():
     _stage(repo, 9, _labels(1_000_000, 3), _samples())
     compact_index(repo)
     _stage(repo, 9, _labels(1_000_000, 1), _samples())
-    assert compact_index(repo) == {"slots": 1, "blocks": 1, "paths_built": 0}
+    r = compact_index(repo)
+    assert (r["slots"], r["blocks"], r["paths_built"], r["paths_extended"]) == (1, 1, 0, 0)
     b = _index(repo)["bounds"][8, 0, 1]
     np.testing.assert_array_equal(b[:, 0], _labels(1_000_000, 1)[:, 0])
     assert (b[:, 1:3] == -1).all()
@@ -173,7 +175,8 @@ def test_path_is_median_across_staged_cycles():
     repo = _repo_with_index()
     for cycle, shift in ((2, 0.0), (3, 0.1), (4, 0.2)):
         _stage(repo, cycle, _labels(1_000_000, 1), _samples(shift))
-    assert compact_index(repo) == {"slots": 3, "blocks": 1, "paths_built": 1}
+    r = compact_index(repo)
+    assert (r["slots"], r["blocks"], r["paths_built"]) == (3, 1, 1)
     g = _index(repo)
     np.testing.assert_allclose(g["track_lat"][0, 1, :5], 70.1 + 0.02 * np.arange(5), atol=1e-6)
 
@@ -184,7 +187,8 @@ def test_existing_path_not_rebuilt():
     compact_index(repo)
     lat = _index(repo)["track_lat"][0, 1]
     _stage(repo, 3, _labels(1_000_000, 1), _samples(0.1))
-    assert compact_index(repo)["paths_built"] == 0
+    r = compact_index(repo)
+    assert (r["paths_built"], r["paths_extended"]) == (0, 0)
     np.testing.assert_array_equal(_index(repo)["track_lat"][0, 1], lat)
 
 
@@ -192,19 +196,75 @@ def test_staged_empty_granule_counts_as_staged():
     repo = _repo_with_index()
     _stage(repo, 9, np.full((6, 25, 4), -1, dtype=np.int64), np.full((1000, 3), np.nan))
     assert staged_slots(repo.readonly_session("main")) == [(8, 0, 1)]
-    assert compact_index(repo) == {"slots": 1, "blocks": 1, "paths_built": 0}
+    r = compact_index(repo)
+    assert (r["slots"], r["blocks"], r["paths_built"]) == (1, 1, 0)
     assert staged_slots(repo.readonly_session("main")) == []
 
 
-def test_too_many_markers_raises():
-    import pytest
+def test_too_many_markers_marks_path_unavailable():
     repo = _repo_with_index()
-    _stage(repo, 2, _labels(1_000_000, 1), _samples(n=1000))
-    a = _samples(n=1000)
-    a[:, 0] += 250 * 1000
-    _stage(repo, 3, _labels(1_000_000, 1), a)
-    with pytest.raises(ValueError):
-        compact_index(repo)
+    labels = _labels(1_000_000, 1)
+    _stage(repo, 2, labels, _samples(n=1000))
+    _stage(repo, 3, labels, _samples(n=1000, start=1_000_000 + 250 * 1000))
+    r = compact_index(repo)
+    assert r["paths_unavailable"] == [(188, 11)]
+    assert (r["paths_built"], r["paths_extended"]) == (0, 0)
+    g = _index(repo)
+    for name in ("track_segment", "track_lon", "track_lat"):
+        assert np.isnan(g[name][0, 1]).all()
+    assert np.isnan(g["track_box"][0, 1]).all()
+    np.testing.assert_array_equal(g["bounds"][1, 0, 1], labels)
+    np.testing.assert_array_equal(g["bounds"][2, 0, 1], labels)
+    assert staged_slots(repo.readonly_session("main")) == []
+
+
+def test_extension_overflow_clears_existing_path():
+    repo = _repo_with_index()
+    _stage(repo, 2, _labels(1_000_000, 1), _samples(n=600))
+    compact_index(repo)
+    assert np.isfinite(_index(repo)["track_box"][0, 1]).all()
+    _stage(repo, 3, _labels(1_000_000, 1), _samples(n=600, start=1_000_000 + 250 * 600))
+    r = compact_index(repo)
+    assert r["paths_unavailable"] == [(188, 11)]
+    g = _index(repo)
+    assert np.isnan(g["track_segment"][0, 1]).all()
+    assert np.isnan(g["track_box"][0, 1]).all()
+
+
+def test_existing_path_is_extended_with_new_markers():
+    repo = _repo_with_index()
+    _stage(repo, 2, _labels(0, 1), _samples(n=12, start=0))  # markers 0..2,750
+    compact_index(repo)
+    g = _index(repo)
+    seg0, lon0, lat0 = (g[n][0, 1].copy() for n in ("track_segment", "track_lon", "track_lat"))
+    r0 = g["track_box"][0, 1, 2]
+    _stage(repo, 3, _labels(0, 1), _samples(shift=0.1, n=21, start=0))  # markers 0..5,000, shifted
+    r = compact_index(repo)
+    assert (r["paths_built"], r["paths_extended"], r["paths_unavailable"]) == (0, 1, [])
+    g = _index(repo)
+    seg, lon, lat = (g[n][0, 1] for n in ("track_segment", "track_lon", "track_lat"))
+    np.testing.assert_array_equal(seg[:21], 250 * np.arange(21))
+    assert np.isnan(seg[21:]).all()
+    np.testing.assert_array_equal(lon[:12], lon0[:12])
+    np.testing.assert_array_equal(lat[:12], lat0[:12])
+    np.testing.assert_allclose(lat[12:21], 70.1 + 0.02 * np.arange(12, 21), atol=1e-9)
+    assert g["track_box"][0, 1, 2] > r0
+
+
+def test_compaction_spanning_blocks_and_rgts():
+    repo = _repo_with_index()
+    placed = {}
+    for k, (cycle, rgt) in enumerate([(8, 188), (9, 188), (8, 189), (9, 189)]):
+        labels = _labels(1_000_000 * (k + 1), k + 1)
+        _stage(repo, cycle, labels, _samples(), rgt=rgt)
+        placed[(cycle - 1, SPEC.rgts.index(rgt))] = labels
+    r = compact_index(repo)
+    assert (r["slots"], r["blocks"], r["paths_built"]) == (4, 4, 2)
+    g = _index(repo)
+    for (ci, ri), labels in placed.items():
+        np.testing.assert_array_equal(g["bounds"][ci, ri, 1], labels)
+    assert (g["bounds"][:, :, [0, 2]] == -1).all()
+    assert staged_slots(repo.readonly_session("main")) == []
 
 
 def test_open_index_is_lazy():

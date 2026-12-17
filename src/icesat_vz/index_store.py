@@ -114,28 +114,51 @@ def staged_slots(session: Session) -> list[tuple[int, int, int]]:
     return sorted(slots)
 
 
-def _build_path(samples: list[np.ndarray], ns: int) -> np.ndarray:
-    """Median centre path ``(ns, 3)`` from per-cycle samples, over the union of markers."""
+def _staged_markers(samples: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Union of finite markers over per-cycle samples, each at its unit-vector median across cycles."""
     segs = np.unique(np.concatenate([s[np.isfinite(s[:, 0]), 0] for s in samples]))
-    if segs.size > ns:
-        raise ValueError(f"{segs.size} path markers exceed n_samples={ns}")
     lon = np.full((len(samples), segs.size), np.nan)
     lat = np.full((len(samples), segs.size), np.nan)
     for i, s in enumerate(samples):
         ok = np.isfinite(s[:, 0])
         j = np.searchsorted(segs, s[ok, 0])
         lon[i, j], lat[i, j] = s[ok, 1], s[ok, 2]
-    out = np.full((ns, len(PFIELDS)), np.nan)
-    if segs.size:
-        mlon, mlat = unit_median(lon, lat, axis=0)
-        out[: segs.size] = np.column_stack([segs, mlon, mlat])
-    return out
+    if not segs.size:
+        return segs, segs.copy(), segs.copy()
+    mlon, mlat = unit_median(lon, lat, axis=0)
+    return segs, np.asarray(mlon), np.asarray(mlat)
+
+
+def _merge_path(existing: np.ndarray, samples: list[np.ndarray]) -> tuple[np.ndarray | None, str]:
+    """New path ``(m, 3)`` from ``existing`` (``(ns, 3)``, NaN rows ignored) plus staged markers.
+
+    Existing markers keep their positions; markers missing from it are added at their
+    staged median. Returns ``(path, kind)`` with kind ``"built"``, ``"extended"`` or
+    ``"unchanged"`` (path None).
+    """
+    old = existing[np.isfinite(existing[:, 0])]
+    segs, lon, lat = _staged_markers(samples)
+    new = ~np.isin(segs, old[:, 0])
+    if not new.any():
+        return None, "unchanged"
+    path = np.concatenate([old, np.column_stack([segs[new], lon[new], lat[new]])])
+    path = path[np.argsort(path[:, 0], kind="stable")]
+    return path, ("extended" if old.size else "built")
 
 
 def compact_index(repo: Repository, message: str = "Compact index") -> dict | None:
-    """Merge staged slots into the cycle-block ``bounds`` and build missing paths.
+    """Merge staged slots into the cycle-block ``bounds`` and build or extend track paths.
 
-    Returns ``{"slots", "blocks", "paths_built"}``, or None (no commit) if nothing is staged.
+    For each staged ``(rgt, region)``, markers missing from its path (all of them if it
+    has none) are added at the unit-vector median of the staged samples; existing
+    markers never move, and ``track_box`` is recomputed over the whole path. If the
+    path would exceed ``n_samples`` markers, that ``(rgt, region)``'s path and
+    ``track_box`` are set to NaN (any existing path is cleared) and it is listed in
+    ``paths_unavailable`` as ``(rgt, region)`` labels; queries treat pathless tracks
+    as always candidate. Labels are compacted and staged chunks deleted regardless.
+
+    Returns ``{"slots", "blocks", "paths_built", "paths_extended", "paths_unavailable"}``,
+    or None (no commit) if nothing is staged.
     """
     session = repo.writable_session("main")
     slots = staged_slots(session)
@@ -158,30 +181,39 @@ def compact_index(repo: Repository, message: str = "Compact index") -> dict | No
             block[ci - c0, gi] = recent[ci, ri, gi]
         bounds[c0:c1, ri] = block
 
-    seg_arr = _array(session, "track_segment")
-    lon_arr = _array(session, "track_lon")
-    lat_arr = _array(session, "track_lat")
+    arrs = [_array(session, f"track_{f}") for f in PFIELDS]
     box_arr = _array(session, "track_box")
+    rgt_labels = _array(session, "rgt")[:]
+    region_labels = _array(session, "region")[:]
     by_track: dict[tuple[int, int], list[int]] = defaultdict(list)
     for ci, ri, gi in slots:
         by_track[(ri, gi)].append(ci)
-    paths_built = 0
+    built, extended, unavailable = 0, 0, []
     for (ri, gi), cis in sorted(by_track.items()):
-        if not np.isnan(seg_arr[ri, gi]).all():
+        existing = np.column_stack([a[ri, gi] for a in arrs])
+        path, kind = _merge_path(existing, [track_recent[ci, ri, gi] for ci in cis])
+        if path is None:
             continue
-        path = _build_path([track_recent[ci, ri, gi] for ci in cis], ns)
-        if np.isnan(path[:, 0]).all():
-            continue
-        seg_arr[ri, gi], lon_arr[ri, gi], lat_arr[ri, gi] = path[:, 0], path[:, 1], path[:, 2]
-        box_arr[ri, gi] = bounding_cap(path[:, 1], path[:, 2])
-        paths_built += 1
+        out = np.full((ns, len(PFIELDS)), np.nan)
+        box = (np.nan,) * len(CAPS)
+        if len(path) > ns:
+            unavailable.append((int(rgt_labels[ri]), int(region_labels[gi])))
+        else:
+            out[: len(path)] = path
+            box = bounding_cap(path[:, 1], path[:, 2])
+            built += kind == "built"
+            extended += kind == "extended"
+        for k, a in enumerate(arrs):
+            a[ri, gi] = out[:, k]
+        box_arr[ri, gi] = box
 
     for ci, ri, gi in slots:
         for name in ("bounds_recent", "track_recent"):
             sync(session.store.delete_dir(f"{GROUP}/{name}/c/{ci}/{ri}/{gi}"))
 
     session.commit(message)
-    return {"slots": len(slots), "blocks": len(groups), "paths_built": paths_built}
+    return {"slots": len(slots), "blocks": len(groups), "paths_built": built,
+            "paths_extended": extended, "paths_unavailable": unavailable}
 
 
 def open_index(session: Session) -> xr.Dataset:
