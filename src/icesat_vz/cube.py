@@ -97,10 +97,10 @@ class CubeSpec:
             raise ValueError(f"{granule.name} has no slot in this cube: {e}") from None
 
     @classmethod
-    def for_granules(cls, granules: list[Granule], **kwargs) -> CubeSpec:
-        """A spec just big enough for the given granules."""
+    def for_granules(cls, granules: list[Granule], cycles: tuple[int, ...] | None = None, **kwargs) -> CubeSpec:
+        """A spec just big enough for the given granules; ``cycles`` overrides the derived cycles."""
         return cls(
-            cycles=tuple(sorted({g.cycle for g in granules})),
+            cycles=tuple(cycles) if cycles is not None else tuple(sorted({g.cycle for g in granules})),
             rgts=tuple(sorted({g.rgt for g in granules})),
             regions=tuple(sorted({g.region for g in granules})),
             **kwargs,
@@ -178,6 +178,10 @@ def create_cube(session: Session, spec: CubeSpec, reference: dict[str, xr.Datase
         # Icechunk itself resolves them by container name.
         ds.vz.to_icechunk(session.store, group=_zarr_group_path(sub), mode="a" if not sub else "w",
                           validate_containers=False)
+
+    from .index_store import create_index  # deferred: index_store imports this module
+
+    create_index(session, spec)
 
 
 def _target_metadata(session: Session, sub: str) -> dict[str, dict]:
