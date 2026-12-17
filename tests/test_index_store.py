@@ -5,7 +5,7 @@ from zarr.core.sync import sync
 
 from icesat_vz.cube import CubeSpec
 from icesat_vz.granules import Granule, parse_name
-from icesat_vz.index_store import create_index
+from icesat_vz.index_store import compact_index, create_index, open_index, stage_slot, staged_slots
 
 SPEC = CubeSpec(cycles=tuple(range(1, 41)), rgts=(188, 189), regions=(10, 11, 12))
 
@@ -70,3 +70,145 @@ def test_create_cube_creates_index():
     create_cube(session, spec, {})
     g = zarr.open_group(session.store, path="index", mode="r", zarr_format=3)
     assert g["bounds"].shape == (2, 1, 1, 6, 25, 4)
+
+
+def _granule(cycle, rgt=188, region=11):
+    t = np.datetime64("2019-01-09", "ns")
+    name = f"ATL06_20190109190534_{rgt:04d}{cycle:02d}{region:02d}_007_01.h5"
+    return Granule(name=name, url="https://x/" + name, cycle=cycle, rgt=rgt, region=region,
+                   version=7, revision=1, begin=t, end=t)
+
+
+def _labels(first_segment, n_chunks_used):
+    out = np.full((6, 25, 4), -1, dtype=np.int64)
+    for k in range(n_chunks_used):
+        s0 = first_segment + k * 10_000
+        out[:, k] = (s0, s0 + 9_999, 1_000 + k, 2_000 + k)
+    return out
+
+
+def _samples(shift=0.0, n=5):
+    out = np.full((1000, 3), np.nan)
+    seg = 1_000_000 + 250 * np.arange(n)
+    out[:n] = np.column_stack([seg, -45.0 + 0.01 * np.arange(n) + shift, 70.0 + 0.02 * np.arange(n) + shift])
+    return out
+
+
+def _repo_with_index():
+    repo = icechunk.Repository.create(icechunk.in_memory_storage())
+    s = repo.writable_session("main")
+    create_index(s, SPEC)
+    s.commit("index")
+    return repo
+
+
+def _stage(repo, cycle, labels, samples):
+    s = repo.writable_session("main")
+    stage_slot(s, SPEC, _granule(cycle), labels, samples)
+    s.commit(f"stage {cycle}")
+
+
+def _index(repo):
+    return zarr.open_group(repo.readonly_session("main").store, path="index", mode="r", zarr_format=3)
+
+
+def test_stage_then_compact_moves_rows_to_block():
+    repo = _repo_with_index()
+    labels = _labels(1_000_000, 3)
+    _stage(repo, 9, labels, _samples())
+    s = repo.readonly_session("main")
+    assert staged_slots(s) == [(8, 0, 1)]
+    result = compact_index(repo)
+    assert result == {"slots": 1, "blocks": 1, "paths_built": 1}
+    g = _index(repo)
+    np.testing.assert_array_equal(g["bounds"][8, 0, 1], labels)
+    assert staged_slots(repo.readonly_session("main")) == []
+    assert np.isfinite(g["track_box"][0, 1, 2])
+    assert g["track_box"][0, 1, 2] > 0
+    np.testing.assert_allclose(g["track_segment"][0, 1, :5], 1_000_000 + 250 * np.arange(5))
+    assert np.isnan(g["track_segment"][0, 1, 5:]).all()
+    ks = keys(repo.readonly_session("main"), "index/track_recent")
+    assert [k for k in ks if "/c/" in k] == []
+
+
+def test_compact_twice_is_noop():
+    repo = _repo_with_index()
+    _stage(repo, 9, _labels(1_000_000, 3), _samples())
+    assert compact_index(repo) is not None
+    before = repo.lookup_branch("main")
+    assert compact_index(repo) is None
+    assert repo.lookup_branch("main") == before
+
+
+def test_compact_with_nothing_staged_returns_none():
+    repo = _repo_with_index()
+    before = repo.lookup_branch("main")
+    assert compact_index(repo) is None
+    assert repo.lookup_branch("main") == before
+
+
+def test_replace_shorter_granule():
+    repo = _repo_with_index()
+    _stage(repo, 9, _labels(1_000_000, 3), _samples())
+    compact_index(repo)
+    _stage(repo, 9, _labels(1_000_000, 1), _samples())
+    assert compact_index(repo) == {"slots": 1, "blocks": 1, "paths_built": 0}
+    b = _index(repo)["bounds"][8, 0, 1]
+    np.testing.assert_array_equal(b[:, 0], _labels(1_000_000, 1)[:, 0])
+    assert (b[:, 1:3] == -1).all()
+
+
+def test_compact_keeps_other_slots_in_block():
+    repo = _repo_with_index()
+    _stage(repo, 9, _labels(1_000_000, 2), _samples())
+    compact_index(repo)
+    _stage(repo, 10, _labels(2_000_000, 1), _samples())
+    compact_index(repo)
+    g = _index(repo)
+    np.testing.assert_array_equal(g["bounds"][8, 0, 1], _labels(1_000_000, 2))
+    np.testing.assert_array_equal(g["bounds"][9, 0, 1], _labels(2_000_000, 1))
+
+
+def test_path_is_median_across_staged_cycles():
+    repo = _repo_with_index()
+    for cycle, shift in ((2, 0.0), (3, 0.1), (4, 0.2)):
+        _stage(repo, cycle, _labels(1_000_000, 1), _samples(shift))
+    assert compact_index(repo) == {"slots": 3, "blocks": 1, "paths_built": 1}
+    g = _index(repo)
+    np.testing.assert_allclose(g["track_lat"][0, 1, :5], 70.1 + 0.02 * np.arange(5), atol=1e-6)
+
+
+def test_existing_path_not_rebuilt():
+    repo = _repo_with_index()
+    _stage(repo, 2, _labels(1_000_000, 1), _samples())
+    compact_index(repo)
+    lat = _index(repo)["track_lat"][0, 1]
+    _stage(repo, 3, _labels(1_000_000, 1), _samples(0.1))
+    assert compact_index(repo)["paths_built"] == 0
+    np.testing.assert_array_equal(_index(repo)["track_lat"][0, 1], lat)
+
+
+def test_staged_empty_granule_counts_as_staged():
+    repo = _repo_with_index()
+    _stage(repo, 9, np.full((6, 25, 4), -1, dtype=np.int64), np.full((1000, 3), np.nan))
+    assert staged_slots(repo.readonly_session("main")) == [(8, 0, 1)]
+    assert compact_index(repo) == {"slots": 1, "blocks": 1, "paths_built": 0}
+    assert staged_slots(repo.readonly_session("main")) == []
+
+
+def test_too_many_markers_raises():
+    import pytest
+    repo = _repo_with_index()
+    _stage(repo, 2, _labels(1_000_000, 1), _samples(n=1000))
+    a = _samples(n=1000)
+    a[:, 0] += 250 * 1000
+    _stage(repo, 3, _labels(1_000_000, 1), a)
+    with pytest.raises(ValueError):
+        compact_index(repo)
+
+
+def test_open_index_is_lazy():
+    repo = _repo_with_index()
+    ds = open_index(repo.readonly_session("main"))
+    assert ds["bounds"].dims == ("cycle", "rgt", "region", "beam", "chunk", "field")
+    assert ds["bounds"].chunks is None
