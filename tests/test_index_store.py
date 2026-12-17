@@ -38,8 +38,11 @@ def test_create_index_shapes_and_chunks():
 def test_create_index_stores_no_chunks():
     session = fresh_session()
     create_index(session, SPEC)
-    for name in ("bounds", "bounds_recent", "track_recent", "track_box"):
-        assert [k for k in keys(session, f"index/{name}") if "/c/" in k] == []
+    for name in ("bounds", "bounds_recent", "track_recent", "track_box",
+                 "track_segment", "track_lon", "track_lat"):
+        found = keys(session, f"index/{name}")
+        assert f"index/{name}/zarr.json" in found
+        assert [k for k in found if "/c/" in k] == []
 
 
 def test_index_opens_with_xarray():
@@ -58,3 +61,12 @@ def test_for_granules_cycles_override():
     assert g.cycle == 3
     spec = CubeSpec.for_granules([g], cycles=tuple(range(1, 41)))
     assert spec.cycles == tuple(range(1, 41))
+
+
+def test_create_cube_creates_index():
+    from icesat_vz.cube import create_cube
+    session = fresh_session()
+    spec = CubeSpec(cycles=(1, 2), rgts=(188,), regions=(10,), subgroups=())
+    create_cube(session, spec, {})
+    g = zarr.open_group(session.store, path="index", mode="r", zarr_format=3)
+    assert g["bounds"].shape == (2, 1, 1, 6, 25, 4)

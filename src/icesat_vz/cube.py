@@ -152,7 +152,7 @@ def _slot_variables(spec: CubeSpec) -> xr.Dataset:
 
 
 def create_cube(session: Session, spec: CubeSpec, reference: dict[str, xr.Dataset]) -> None:
-    """Write the empty template.
+    """Write a fresh, empty template (including the index group); existing contents are replaced.
 
     ``reference`` maps each subgroup to one parsed beam (any granule). It supplies
     each variable's dtype, codecs, fill value and attributes.

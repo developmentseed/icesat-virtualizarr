@@ -32,7 +32,10 @@ def n_chunks(spec: CubeSpec) -> int:
 
 
 def create_index(session: Session, spec: CubeSpec) -> None:
-    """Write the empty index arrays and their coordinates."""
+    """Write a fresh, empty index group and its coordinates.
+
+    Like ``create_cube`` this makes a new template: existing index contents are replaced.
+    """
     root = zarr.open_group(session.store, mode="a", zarr_format=3)
     g = root.require_group(GROUP)
     cfg = {"write_empty_chunks": False}
