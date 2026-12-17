@@ -152,10 +152,13 @@ def compact_index(repo: Repository, message: str = "Compact index") -> dict | No
     For each staged ``(rgt, region)``, markers missing from its path (all of them if it
     has none) are added at the unit-vector median of the staged samples; existing
     markers never move, and ``track_box`` is recomputed over the whole path. If the
-    path would exceed ``n_samples`` markers, that ``(rgt, region)``'s path and
-    ``track_box`` are set to NaN (any existing path is cleared) and it is listed in
-    ``paths_unavailable`` as ``(rgt, region)`` labels; queries treat pathless tracks
-    as always candidate. Labels are compacted and staged chunks deleted regardless.
+    path would exceed ``n_samples`` markers, that ``(rgt, region)``'s path is set to
+    NaN (any existing path is cleared), its ``track_box`` to ``(NaN, NaN, +inf)``, and
+    it is listed in ``paths_unavailable`` as ``(rgt, region)`` labels; queries treat
+    pathless tracks as always candidate. Unavailability is sticky: a track whose
+    ``track_box`` radius is +inf never gets a path built or extended again, and is not
+    listed again (``paths_unavailable`` holds only tracks newly made unavailable by
+    this call). Labels are compacted and staged chunks deleted regardless.
 
     Returns ``{"slots", "blocks", "paths_built", "paths_extended", "paths_unavailable"}``,
     or None (no commit) if nothing is staged.
@@ -190,12 +193,14 @@ def compact_index(repo: Repository, message: str = "Compact index") -> dict | No
         by_track[(ri, gi)].append(ci)
     built, extended, unavailable = 0, 0, []
     for (ri, gi), cis in sorted(by_track.items()):
+        if np.isposinf(box_arr[ri, gi, CAPS.index("radius_m")]):
+            continue  # sticky: unavailable tracks stay pathless
         existing = np.column_stack([a[ri, gi] for a in arrs])
         path, kind = _merge_path(existing, [track_recent[ci, ri, gi] for ci in cis])
         if path is None:
             continue
         out = np.full((ns, len(PFIELDS)), np.nan)
-        box = (np.nan,) * len(CAPS)
+        box = (np.nan, np.nan, np.inf)
         if len(path) > ns:
             unavailable.append((int(rgt_labels[ri]), int(region_labels[gi])))
         else:

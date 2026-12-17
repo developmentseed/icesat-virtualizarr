@@ -212,7 +212,7 @@ def test_too_many_markers_marks_path_unavailable():
     g = _index(repo)
     for name in ("track_segment", "track_lon", "track_lat"):
         assert np.isnan(g[name][0, 1]).all()
-    assert np.isnan(g["track_box"][0, 1]).all()
+    assert np.isnan(g["track_box"][0, 1, :2]).all() and np.isposinf(g["track_box"][0, 1, 2])
     np.testing.assert_array_equal(g["bounds"][1, 0, 1], labels)
     np.testing.assert_array_equal(g["bounds"][2, 0, 1], labels)
     assert staged_slots(repo.readonly_session("main")) == []
@@ -228,7 +228,28 @@ def test_extension_overflow_clears_existing_path():
     assert r["paths_unavailable"] == [(188, 11)]
     g = _index(repo)
     assert np.isnan(g["track_segment"][0, 1]).all()
-    assert np.isnan(g["track_box"][0, 1]).all()
+    assert np.isnan(g["track_box"][0, 1, :2]).all() and np.isposinf(g["track_box"][0, 1, 2])
+
+
+def test_unavailable_track_is_sticky():
+    repo = _repo_with_index()
+    labels = _labels(1_000_000, 1)
+    _stage(repo, 2, labels, _samples(n=1000))
+    _stage(repo, 3, labels, _samples(n=1000, start=1_000_000 + 250 * 1000))
+    assert compact_index(repo)["paths_unavailable"] == [(188, 11)]
+    box = _index(repo)["track_box"][0, 1]
+    assert np.isnan(box[:2]).all() and np.isposinf(box[2])
+    short = _labels(3_000_000, 1)
+    _stage(repo, 4, short, _samples(n=5))
+    r = compact_index(repo)
+    assert (r["paths_built"], r["paths_extended"], r["paths_unavailable"]) == (0, 0, [])
+    g = _index(repo)
+    for name in ("track_segment", "track_lon", "track_lat"):
+        assert np.isnan(g[name][0, 1]).all()
+    box = g["track_box"][0, 1]
+    assert np.isnan(box[:2]).all() and np.isposinf(box[2])
+    np.testing.assert_array_equal(g["bounds"][3, 0, 1], short)
+    assert staged_slots(repo.readonly_session("main")) == []
 
 
 def test_existing_path_is_extended_with_new_markers():
