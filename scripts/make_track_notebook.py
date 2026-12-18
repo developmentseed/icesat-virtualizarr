@@ -12,18 +12,18 @@ code = lambda s: cells.append(nbf.v4.new_code_cell(s.strip()))
 md(r"""
 # Selecting by track position and time
 
-The ATL06 cube built in `atl06_virtual_cube.ipynb` (`data/atl06_rgt0188.icechunk`) has one slot per granule, `(cycle, rgt, region, beam, along_track)`. This notebook adds a small index to it, then selects data with a polygon and a time window, reading only the chunks that can hold matching points. Every step is written out here. The same code is packaged in `src/icesat_vz/track_index.py`.
+The ATL06 cube built in `atl06_virtual_cube.ipynb` (`data/atl06_rgt0188.icechunk`) has one slot per granule, `(cycle, rgt, region, beam, along_track)`, and a **track index** stored next to it in an `index` group. The cube notebook writes the index: each granule stages its own entries in the same commit as its references, and compaction merges them. This notebook only reads it, to select data with a polygon and a time window while reading only the chunks that can hold matching points. Every step is written out here. The same code is packaged in `src/icesat_vz/` (`geometry.py`, `index_store.py`, `query.py`).
 
 The idea:
 
 * `segment_id` counts 20 m steps along a reference ground track (RGT) from the equator, so `(rgt, segment_id)` is **the same place in every cycle**. It strictly increases within a beam.
-* So each 10,000-segment chunk is bounded by its first and last `segment_id`, and by its earliest and latest `delta_time`. That's 4 numbers per chunk.
-* The RGT's path is fixed: sample it once (every 5 km) and every cycle shares it.
+* So each 10,000-segment chunk is bounded by its first and last `segment_id`, and by its earliest and latest time. That's 4 numbers per chunk: its *labels*.
+* The RGT's path is fixed: a point every 5 km along it, shared by every cycle, and a bounding cap around each region's path.
 
 A query then runs in three steps:
 
-1. **Polygon → `segment_id` intervals**, from the RGT path widened by a buffer that covers every beam. Done once for all cycles.
-2. **Intervals + time window → chunks**, by comparing numbers in the index. No data is read.
+1. **Polygon → `segment_id` intervals.** A cap test picks the tracks that pass near the polygon; only their paths are loaded and tested, in a map centred on the polygon. Done once for all cycles.
+2. **Intervals + time window → chunks**, by comparing numbers in the labels. No data is read.
 3. **Read those chunks**, then keep the points that are really inside the polygon and window.
 """)
 
@@ -36,6 +36,7 @@ md("## Setup")
 code(install_cell(CORE + COMMON))
 code(r"""
 import os, time, warnings
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -43,9 +44,10 @@ import icechunk
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import pyproj
 import xarray as xr
-from matplotlib.path import Path as Polygon
-from pyproj import Transformer
+from matplotlib.path import Path as PolygonPath
+from zarr.core.sync import sync
 
 # In a copy of this repo the cube goes in <repo>/data; anywhere else (e.g. a notebook
 # uploaded on its own to a hub) in ./data next to the notebook. ATL06_CUBE overrides both.
@@ -58,7 +60,8 @@ MIRROR = os.environ.get("ATL06_MIRROR")
 ACCESS = os.environ.get("ATL06_ACCESS", "local" if MIRROR else "https")
 assert REPO_PATH.exists(), f"no cube at {REPO_PATH}: run atl06_virtual_cube.ipynb first, or set ATL06_CUBE"
 CHUNK = 10_000                      # cube chunk length along track
-SLOT_BEAM_DIMS = ("cycle", "rgt", "region", "beam")
+ALONG_TRACK = "along_track"
+BEAM_SLOT_DIMS = ("cycle", "rgt", "region", "beam")
 """)
 md(LOGIN_MD + "\n\nWith `ACCESS = \"local\"` no login is needed, and this cell does nothing.")
 code("if ACCESS == \"local\":\n    print(\"reading a local copy: no Earthdata login needed\")\nelse:\n" + "\n".join("    " + line if line else line for line in LOGIN_CELL.splitlines()))
@@ -69,7 +72,7 @@ Open the repository. Chunk references in the store are relative (`vcc://atl06/�
 |---|---|---|
 | `"https"` | NSIDC's HTTPS endpoint | Earthdata bearer token from `http_client_options(auth)` |
 | `"s3"` | `s3://nsidc-cumulus-prod-protected/ATLAS/ATL06/` | temporary S3 keys from `earthdata_s3_credentials(...)`, refreshed before they expire. Only from AWS us-west-2 |
-| `"local"` | `ATL06_MIRROR`, a folder laid out like `<mirror>/007/YYYY/MM/DD/<granule>.h5` | none. File times must not be newer than at NSIDC, because each reference records the source's last-modified time |
+| `"local"` | `ATL06_MIRROR`, a folder laid out like `<mirror>/007/YYYY/MM/DD/<granule>.h5` | none. File times must not be newer than the cube's references: each reference records when it was written, and Icechunk refuses a file that changed after that |
 """)
 code(r"""
 ATL06_HTTPS = "https://data.nsidc.earthdatacloud.nasa.gov/nsidc-cumulus-prod-protected/ATLAS/ATL06/"
@@ -115,194 +118,398 @@ print("dims:", dict(cube.sizes))
 print(f"{len(cube.data_vars)} variables, e.g. h_li {cube.h_li.dtype}, chunks {cube.h_li.encoding['chunks']}")
 """)
 code(r"""
-# When each slot's granule was acquired
-cube.t_start.sel(rgt=188).to_series().dt.strftime("%Y-%m-%d %H:%M").unstack("region")
+# When each filled slot's granule was acquired
+filled = (cube.granule.sel(rgt=188) != "").any("region")
+cube.t_start.sel(rgt=188).sel(cycle=filled).to_series().dt.strftime("%Y-%m-%d %H:%M").unstack("region")
 """)
 code(r"""
 # Valid segments per beam (the cube pads each beam to 250,000)
-cube.n_segments.sel(rgt=188, region=11).to_pandas()
+cube.n_segments.sel(rgt=188, region=11).sel(cycle=filled).to_pandas()
 """)
 
 md(r"""
-## Build the track index
+## The stored track index
 
-The index has two parts.
+The `index` group holds plain (non-virtual) arrays, laid out on the cube's own slot dimensions:
 
-**Per chunk**: first and last `segment_id`, and min and max `delta_time`. They come from reading `segment_id` and `delta_time` once per beam. `segment_id` must strictly increase, and the code checks it. `delta_time` *almost* increases: adjacent segments can be out of order by a few milliseconds (each segment's time is an average over its photons). So a chunk's time bounds are its min and max, not its first and last values.
+```
+index/
+  bounds         (cycle, rgt, region, beam, chunk, field)  compacted labels: one chunk per 8 cycles × 1 RGT
+  bounds_recent  (cycle, rgt, region, beam, chunk, field)  staged labels: one small chunk per granule slot
+  track_recent   (cycle, rgt, region, sample, pfield)      staged path points of each granule
+  track_segment, track_lon, track_lat  (rgt, region, sample)   the path: a point every 250 segments (5 km)
+  track_box      (rgt, region, cap)                            the path's bounding cap: centre lon, lat, radius in m
+```
 
-**The RGT path**: the median position of the centre beam pair (`gt2l`, `gt2r`) over all cycles, one sample every 250 segments (5 km). The median keeps the path on the RGT even though two cycles here were pointed off it. Positions are in EPSG:3031 (south polar stereographic) metres, which suits this Antarctic cube. A global index would store each region's path in a fitting projection.
+**Labels.** For every 10,000-segment chunk: first and last `segment_id`, and earliest and latest time in ns (`-1` = no chunk). Min/max rather than first/last for time, because adjacent segments can be out of order by a few milliseconds.
+
+**Path.** The point halfway between the two centre beams (`gt2l`, `gt2r`) at every `segment_id` that is a multiple of 250, each at its median position over the cycles. That is close to the RGT itself, even though two cycles here were pointed off it. Positions are lon/lat, and the cap is a centre and a radius, so it works anywhere on the globe, including at the poles and across ±180°.
+
+**Staged and compacted.** Adding a granule writes its labels and path points to the staging arrays (`bounds_recent`, `track_recent`), in the same commit as its references. Compaction later merges them into the 8-cycle `bounds` blocks and builds or extends the path and its cap. A query reads both: a staged slot's labels replace its compacted ones, and a staged granule's path points are merged into its track's path exactly as compaction will merge them. So a granule can be found as soon as it is committed, as long as the query is given the staged slots. Finding them is a key listing, `staged_slots`, which reads nothing.
 """)
 code(r"""
-TRACK_SPACING = 250                 # segments between path samples = 5 km
-CENTRE_BEAMS = ("gt2l", "gt2r")
-to_3031 = Transformer.from_crs("EPSG:4326", "EPSG:3031", always_xy=True)
+GROUP = "index"
+FIELDS = ("segment_first", "segment_last", "time_min", "time_max")
+FILL = -1
+TRACK_SPACING = 250                 # a path point every 250 segments (5 km)
+PFIELDS = ("segment", "lon", "lat")
+CAPS = ("lon", "lat", "radius_m")
 
 
-def build_track_index(cube):
-    n_seg = cube.n_segments.load()
-    n_chunks = cube.sizes["along_track"] // CHUNK
-    shape = n_seg.shape + (n_chunks, 2)
-    seg_range = np.full(shape, -1, dtype=np.int64)
-    time_range = np.full(shape, np.datetime64("NaT"), dtype="datetime64[ns]")
-    centre = []
+def open_index(session):
+    return xr.open_zarr(session.store, group=GROUP, consolidated=False, chunks=None)
 
-    for idx in np.ndindex(*n_seg.shape):            # every (cycle, rgt, region, beam)
-        n = int(n_seg.values[idx])
-        if n == 0:
-            continue
-        beam = str(cube.beam.values[idx[3]])
-        names = ["segment_id", "delta_time"] + (["latitude", "longitude"] if beam in CENTRE_BEAMS else [])
-        d = cube[names].isel({**dict(zip(SLOT_BEAM_DIMS, idx)), "along_track": slice(0, n)}).load()
-        seg = d.segment_id.values.astype(np.int64)
-        if not np.all(np.diff(seg) > 0):
-            raise ValueError(f"segment_id not strictly increasing at {idx}")
-        first = np.arange(0, n, CHUNK)                      # first index of each chunk
-        last = np.minimum(first + CHUNK, n) - 1             # last real index of each chunk
-        t = d.delta_time.values.astype("datetime64[ns]").view("int64")
-        seg_range[idx][: len(first)] = np.column_stack([seg[first], seg[last]])
-        time_range[idx][: len(first)] = np.column_stack(
-            [np.minimum.reduceat(t, first), np.maximum.reduceat(t, first)]).view("datetime64[ns]")
-        if beam in CENTRE_BEAMS:
-            x, y = to_3031.transform(d.longitude.values, d.latitude.values)
-            centre.append(pd.DataFrame(dict(rgt=int(cube.rgt.values[idx[1]]), seg=seg, x=x, y=y)))
 
-    # RGT path: median centre-pair position per 5 km bin of segment_id, over every cycle
-    centre = pd.concat(centre, ignore_index=True)
-    centre["bin"] = centre.seg // TRACK_SPACING
-    per_rgt = {r: g.groupby("bin")[["seg", "x", "y"]].median() for r, g in centre.groupby("rgt")}
-    n_samples = max(len(p) for p in per_rgt.values())
-    track = {k: np.full((cube.sizes["rgt"], n_samples), np.nan) for k in ("seg", "x", "y")}
-    for i, r in enumerate(cube.rgt.values):
-        p = per_rgt.get(int(r))
-        if p is not None:
-            for k in track:
-                track[k][i, : len(p)] = p[k].values
+def staged_slots(session):
+    # (ci, ri, gi) positions of every slot with a staged bounds_recent chunk, sorted
+    async def collect():
+        return [k async for k in session.store.list_prefix(f"{GROUP}/bounds_recent")]
 
-    dims = SLOT_BEAM_DIMS + ("chunk", "bound")
-    return xr.Dataset(
-        {
-            "segment_range": (dims, seg_range, {"description": "first/last segment_id in the chunk; -1 if empty"}),
-            "time_range": (dims, time_range, {"description": "min/max delta_time in the chunk"}),
-            "track_segment": (("rgt", "sample"), np.where(np.isnan(track["seg"]), -1, np.round(track["seg"])).astype(np.int64)),
-            "track_x": (("rgt", "sample"), track["x"], {"units": "m", "crs": "EPSG:3031"}),
-            "track_y": (("rgt", "sample"), track["y"], {"units": "m", "crs": "EPSG:3031"}),
-        },
-        coords={**{d: cube[d].values for d in SLOT_BEAM_DIMS}, "bound": ["first", "last"]},
-    )
-""")
-md(r"""
-The index is stored in the same repository as plain (non-virtual) arrays in an `index` group, in one commit. It's built once, and again after granules are added.
-""")
-code(r"""
-if "index" not in tree.children:
-    s = repo.writable_session("main")
-    t = time.time()
-    built = build_track_index(open_cube(s).to_dataset())
-    built.to_zarr(s.store, group="index", mode="w", consolidated=False, zarr_format=3)
-    print(f"built in {time.time() - t:.1f} s; commit", s.commit("Add track index"))
-    session = repo.readonly_session("main")
-    cube = open_cube(session).to_dataset()
+    marker = f"{GROUP}/bounds_recent/c/"
+    slots = set()
+    for key in sync(collect()):
+        if key.startswith(marker):
+            ci, ri, gi = key[len(marker):].split("/")[:3]
+            slots.add((int(ci), int(ri), int(gi)))
+    return sorted(slots)
 
-index = xr.open_zarr(session.store, group="index", consolidated=False, zarr_format=3).load()
-print(f"index size: {index.nbytes / 1e3:.0f} kB")
+
+index = open_index(session)
+staged = staged_slots(session)
+print(f"index: {index.nbytes / 1e6:.1f} MB if fully loaded; staged slots: {len(staged)}")
 index
 """)
 code(r"""
-# The index for one beam: each row is a chunk
-one = index.sel(rgt=188, region=11, beam="gt1l", cycle=6)
-n = int((one.segment_range.sel(bound="first") >= 0).sum())
-pd.DataFrame({
-    "first segment_id": one.segment_range.sel(bound="first").values[:n],
-    "last segment_id": one.segment_range.sel(bound="last").values[:n],
-    "earliest": one.time_range.sel(bound="first").values[:n],
-    "latest": one.time_range.sel(bound="last").values[:n],
-})
-""")
+def current_labels(index):
+    # Labels as a query sees them: a staged slot's bounds_recent rows replace its bounds rows.
+    bounds, recent = index.bounds.values, index.bounds_recent.values
+    is_staged = (recent != FILL).any(axis=(3, 4, 5), keepdims=True)
+    return xr.DataArray(np.where(is_staged, recent, bounds), dims=index.bounds.dims, coords=index.bounds.coords)
 
-md("""
-## The query
 
-A 50 km square where the track leaves region 10 for region 11 (79° S), from October 2019 to March 2020. `segment_id` runs on across the granule boundary, so one interval covers both regions.
+labels = current_labels(index)
+# The labels of one beam: each row is a chunk
+one = labels.sel(rgt=188, region=11, beam="gt1l", cycle=6).to_pandas()
+one = one[one.segment_first != FILL]
+one.assign(time_min=pd.to_datetime(one.time_min), time_max=pd.to_datetime(one.time_max))
 """)
 code(r"""
+# Each region's path and its bounding cap
+pd.DataFrame({
+    "path points": np.isfinite(index.track_segment.sel(rgt=188)).sum("sample").values,
+    "first segment": index.track_segment.sel(rgt=188).min("sample").values,
+    "last segment": index.track_segment.sel(rgt=188).max("sample").values,
+    "cap lon": index.track_box.sel(rgt=188, cap="lon").values,
+    "cap lat": index.track_box.sel(rgt=188, cap="lat").values,
+    "cap radius (km)": index.track_box.sel(rgt=188, cap="radius_m").values / 1e3,
+}, index=pd.Index(index.region.values, name="region")).round(2)
+""")
+
+md(r"""
+## Geometry helpers
+
+Positions are turned into 3-D unit vectors to average them (or take a median across cycles), because averaging lon/lat breaks across ±180° and near the poles. The cap's centre is the mean vector and its radius the largest distance from it, measured on the WGS84 ellipsoid. Two caps can only hold points within `margin` of each other if their centres are closer than both radii plus `margin`.
+""")
+code(r"""
+GEOD = pyproj.Geod(ellps="WGS84")
+
+
+def to_unit(lon, lat):
+    lon, lat = np.radians(np.asarray(lon, float)), np.radians(np.asarray(lat, float))
+    return np.stack([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)], axis=-1)
+
+
+def from_unit(v):
+    v = np.asarray(v, float)
+    lon = np.degrees(np.arctan2(v[..., 1], v[..., 0]))
+    lat = np.degrees(np.arctan2(v[..., 2], np.hypot(v[..., 0], v[..., 1])))
+    return lon, lat
+
+
+def normalise(v):
+    n = np.linalg.norm(v, axis=-1, keepdims=True)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(n > 0, v / n, np.nan)
+
+
+def unit_median(lon, lat, axis):
+    # Component-wise median of unit vectors along `axis`, renormalised; NaNs ignored.
+    v = to_unit(lon, lat)
+    ax = axis if axis >= 0 else np.ndim(lon) + axis
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        med = np.nanmedian(v, axis=ax)
+    return from_unit(normalise(med))
+
+
+def geodesic_m(lon1, lat1, lon2, lat2):
+    lon1, lat1, lon2, lat2 = np.broadcast_arrays(*(np.asarray(a, float) for a in (lon1, lat1, lon2, lat2)))
+    return np.asarray(GEOD.inv(lon1, lat1, lon2, lat2)[2])
+
+
+def bounding_cap(lon, lat):
+    # (centre lon, centre lat, radius m): mean-vector centre, largest geodesic distance from it.
+    lon, lat = np.asarray(lon, float).ravel(), np.asarray(lat, float).ravel()
+    ok = np.isfinite(lon) & np.isfinite(lat)
+    lon, lat = lon[ok], lat[ok]
+    if lon.size == 0:
+        return (np.nan, np.nan, np.nan)
+    clon, clat = from_unit(normalise(to_unit(lon, lat).mean(axis=0)))
+    r = float(geodesic_m(np.full(lon.shape, clon), np.full(lon.shape, clat), lon, lat).max())
+    return (float(clon), float(clat), r)
+
+
+def caps_overlap(cap_a, cap_b, margin_m):
+    # True where the two caps, grown by margin_m, intersect (broadcasts over arrays of caps).
+    lon_a, lat_a, r_a = cap_a
+    lon_b, lat_b, r_b = cap_b
+    return geodesic_m(lon_a, lat_a, lon_b, lat_b) <= np.asarray(r_a) + np.asarray(r_b) + margin_m
+""")
+md(r"""
+`merge_path` is the step compaction uses to add staged path points to a track's path: points the path doesn't have yet are added at their median position over the staged cycles, and points already on it never move. The query uses the same function, so a staged track is searched on exactly the path it will have after compaction.
+""")
+code(r"""
+def staged_markers(samples):
+    # Union of the path points in per-cycle samples, each at its unit-vector median across cycles.
+    segs = np.unique(np.concatenate([s[np.isfinite(s[:, 0]), 0] for s in samples]))
+    lon = np.full((len(samples), segs.size), np.nan)
+    lat = np.full((len(samples), segs.size), np.nan)
+    for i, s in enumerate(samples):
+        ok = np.isfinite(s[:, 0])
+        j = np.searchsorted(segs, s[ok, 0])
+        lon[i, j], lat[i, j] = s[ok, 1], s[ok, 2]
+    if not segs.size:
+        return segs, segs.copy(), segs.copy()
+    mlon, mlat = unit_median(lon, lat, axis=0)
+    return segs, np.asarray(mlon), np.asarray(mlat)
+
+
+def merge_path(existing, samples):
+    # Existing path (NaN rows ignored) plus staged points it doesn't have yet.
+    # Returns (path, "built" | "extended") or (None, "unchanged"). Queries use it too (section 11).
+    old = existing[np.isfinite(existing[:, 0])]
+    segs, lon, lat = staged_markers(samples)
+    new = ~np.isin(segs, old[:, 0])
+    if not new.any():
+        return None, "unchanged"
+    path = np.concatenate([old, np.column_stack([segs[new], lon[new], lat[new]])])
+    path = path[np.argsort(path[:, 0], kind="stable")]
+    return path, ("extended" if old.size else "built")
+""")
+
+md(r"""
+## The query
+
+A 50 km square where the track leaves region 10 for region 11 (79° S), from October 2019 to March 2020. Each region has its own path, so the square gives one interval per region. `segment_id` runs on across the granule boundary, so the two intervals meet, and each selects chunks of both regions where they overlap.
+
+**A local map per query.** Distances and inside tests are done in an *azimuthal equidistant* map centred on the polygon's cap: distances from the centre are true, and nearby distances are very close to true, wherever on Earth the polygon is. Polygon edges are straight lines in this map, which is a good approximation for polygons up to a few hundred km. Larger polygons are out of scope.
+""")
+code(r"""
+class LocalMap:
+    # Azimuthal-equidistant map (metres) centred on (lon0, lat0), WGS84.
+    def __init__(self, lon0, lat0):
+        crs = pyproj.CRS.from_proj4(f"+proj=aeqd +lat_0={lat0} +lon_0={lon0} +datum=WGS84 +units=m +no_defs")
+        self._fwd = pyproj.Transformer.from_crs("EPSG:4326", crs, always_xy=True)
+        self._inv = pyproj.Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+
+    def forward(self, lon, lat):
+        return self._fwd.transform(lon, lat)
+
+    def inverse(self, x, y):
+        return self._inv.transform(x, y)
+
+
 def square(lon, lat, size_km):
-    # A size_km square in EPSG:3031 metres, centred on (lon, lat), as a closed ring.
-    x, y = to_3031.transform(lon, lat)
+    # Closed lon/lat ring (5, 2) of a square of side size_km centred on (lon, lat).
     h = size_km * 500.0
-    return np.array([[x - h, y - h], [x + h, y - h], [x + h, y + h], [x - h, y + h], [x - h, y - h]])
+    x, y = np.array([-h, h, h, -h, -h]), np.array([-h, -h, h, h, -h])
+    lo, la = LocalMap(lon, lat).inverse(x, y)
+    return np.column_stack([lo, la])
 
 
-polygon = square(lon=55.8, lat=-79.0, size_km=50)
+def distance_to_ring(x, y, ring_xy):
+    # Planar distance from points to the polygon's edges.
+    px, py = np.asarray(x, float), np.asarray(y, float)
+    ring = np.asarray(ring_xy, float)
+    a, b = ring[:-1], ring[1:]
+    ab = b - a
+    t = np.clip(((px[:, None] - a[:, 0]) * ab[:, 0] + (py[:, None] - a[:, 1]) * ab[:, 1]) / (ab ** 2).sum(1), 0, 1)
+    dx = px[:, None] - (a[:, 0] + t * ab[:, 0])
+    dy = py[:, None] - (a[:, 1] + t * ab[:, 1])
+    return np.sqrt(dx ** 2 + dy ** 2).min(1)
+
+
+def polygon_frame(polygon):
+    # (the polygon's cap, the local map at its centre, the closed ring in map metres)
+    ring = np.asarray(polygon, dtype=float)
+    if np.allclose(ring[0], ring[-1]):
+        ring = ring[:-1]          # a repeated closing vertex would pull the cap centre towards it
+    cap = bounding_cap(ring[:, 0], ring[:, 1])
+    local = LocalMap(cap[0], cap[1])
+    x, y = local.forward(ring[:, 0], ring[:, 1])
+    xy = np.column_stack([x, y])
+    return cap, local, np.vstack([xy, xy[:1]])
+
+
+polygon = square(55.8, -79.0, 50)
 start, end = np.datetime64("2019-10-01", "ns"), np.datetime64("2020-03-31", "ns")
 """)
 
 md(r"""
 ### Step 1: polygon → `segment_id` intervals
 
-A path sample counts if it is inside the polygon, or closer to its edge than `buffer_m` plus half the sample spacing. The buffer must reach the beam farthest from the RGT. That is 3.4 km when the spacecraft points at the RGT, but up to 7.04 km in two off-pointed passes in this cube (cycle 2, and cycle 4 on 10 July 2019), hence 7.5 km. Consecutive hit samples form one interval, so a track that crosses a polygon twice gives two.
+**Cap prefilter.** Every track's cap (`track_box`, a few numbers per RGT) is compared with the polygon's cap. Only tracks whose caps come within `reach` of it are candidates, and only their paths are loaded.
+
+**Path test.** Each candidate's path points are projected to the local map. A point counts if it is inside the polygon or within `reach` of its edge, where `reach` is the buffer plus half the point spacing. The buffer must reach the beam farthest from the RGT: 3.4 km when the spacecraft points at the RGT, but up to 7.04 km in two off-pointed passes in this cube (cycle 2, and cycle 4 on 10 July 2019), hence 7.5 km. Consecutive hit points form one interval, padded by one spacing at each end, so a track that crosses a polygon twice gives two intervals.
+
+**Staging overlay.** `staged` lists the slots with staged labels. For each track they touch, the staged path points are merged into the path with `merge_path`, and the cap is recomputed from the merged path. So a granule that reaches past the stored path, or a track with no path yet, is still found before compaction. Without `staged`, granules added since the last compaction would be invisible.
+
+**Unpathed tracks.** A track whose cap radius is +inf has no usable path ("unavailable": its path would overflow the array, or its granules have labels but no centre-beam points). So does a staged track whose merge overflows or has no point at all. These are returned as `unpathed`, and step 2 selects all their chunks: slower, but never wrong.
+
+**Why nothing is missed.** A beam point inside the polygon is within the buffer of its RGT position, which is within half a spacing of a path point. So that path point is within `reach` of the polygon, and the padding covers the segments up to the next point. The cap test uses the same margin, so it never drops a track that could produce a hit.
 """)
 code(r"""
-def distance_to_edge(px, py, ring):
-    # Distance from each point to the nearest edge of a closed ring.
-    a, b = ring[:-1], ring[1:]
-    ab = b - a
-    t = ((px[:, None] - a[:, 0]) * ab[:, 0] + (py[:, None] - a[:, 1]) * ab[:, 1]) / (ab ** 2).sum(1)
-    t = np.clip(t, 0, 1)
-    return np.hypot(px[:, None] - (a[:, 0] + t * ab[:, 0]), py[:, None] - (a[:, 1] + t * ab[:, 1])).min(1)
+BUFFER_M = 7_500
+HALF_SPACING_M = TRACK_SPACING * 20 / 2      # segments are 20 m apart: 2.5 km
 
 
-def track_intervals(index, polygon, buffer_m=7_500):
-    half_step = TRACK_SPACING * 20 / 2
-    rows = []
-    for i, rgt in enumerate(index.rgt.values):
-        seg = index.track_segment.values[i]
-        ok = seg >= 0
-        x, y, seg = index.track_x.values[i][ok], index.track_y.values[i][ok], seg[ok]
-        hit = Polygon(polygon).contains_points(np.column_stack([x, y]))
-        hit |= distance_to_edge(x, y, polygon) <= buffer_m + half_step
-        edges = np.flatnonzero(np.diff(np.r_[0, hit.astype(int), 0]))    # starts and ends of runs of hits
-        for a, b in zip(edges[::2], edges[1::2] - 1):
-            rows.append(dict(rgt=int(rgt), first=int(seg[a]) - TRACK_SPACING, last=int(seg[b]) + TRACK_SPACING))
-    return pd.DataFrame(rows, columns=["rgt", "first", "last"])
+def effective_paths(index, staged, unavailable):
+    # {(ri, gi): path} for tracks touched by staged slots, merged as compaction will; plus unpathed ones
+    by_track = defaultdict(list)
+    for ci, ri, gi in staged:
+        if not unavailable[ri, gi]:
+            by_track[(int(ri), int(gi))].append(int(ci))
+    ns = index.sizes["sample"]
+    paths, unpathed = {}, []
+    for (ri, gi), cis in sorted(by_track.items()):
+        track = index[["track_segment", "track_lon", "track_lat"]].isel(rgt=ri, region=gi)
+        existing = np.column_stack([track.track_segment.values, track.track_lon.values, track.track_lat.values])
+        samples = [index.track_recent.isel(cycle=ci, rgt=ri, region=gi).values for ci in cis]
+        path, _ = merge_path(existing, samples)
+        if path is None:
+            path = existing[np.isfinite(existing[:, 0])]
+        if len(path) > ns or not len(path):
+            unpathed.append((ri, gi))
+        else:
+            paths[(ri, gi)] = path
+    return paths, unpathed
 
 
-intervals = track_intervals(index, polygon)
+def path_intervals(seg, lon, lat, local, ring, reach):
+    # [(first, last)] segment intervals of one path's points inside or within `reach` of the ring
+    ok = np.isfinite(seg) & np.isfinite(lon) & np.isfinite(lat)
+    if not ok.any():
+        return []
+    seg = seg[ok].astype(np.int64)
+    x, y = local.forward(lon[ok], lat[ok])
+    x, y = np.asarray(x), np.asarray(y)
+    hit = PolygonPath(ring).contains_points(np.column_stack([x, y]))
+    hit |= distance_to_ring(x, y, ring) <= reach
+    edges = np.flatnonzero(np.diff(np.r_[0, hit.astype(int), 0]))      # contiguous runs of hits
+    return [(int(seg[s]) - TRACK_SPACING, int(seg[e]) + TRACK_SPACING) for s, e in zip(edges[::2], edges[1::2] - 1)]
+
+
+def track_intervals(index, polygon, staged=(), buffer_m=BUFFER_M):
+    cap, local, ring = polygon_frame(polygon)
+    reach = buffer_m + HALF_SPACING_M
+    box = index.track_box.values                                        # (rgt, region, cap)
+    clon, clat, rad = (box[..., CAPS.index(k)].copy() for k in CAPS)
+    unavailable = np.isposinf(rad)
+
+    staged_paths, staged_unpathed = effective_paths(index, staged, unavailable)
+    for (ri, gi), path in staged_paths.items():
+        clon[ri, gi], clat[ri, gi], rad[ri, gi] = bounding_cap(path[:, 1], path[:, 2])
+    candidate = caps_overlap((clon, clat, rad), cap, reach)              # NaN centre -> False
+
+    found = []                                                          # (ri, first, last)
+    for (ri, gi), path in staged_paths.items():
+        if candidate[ri, gi]:
+            found += [(ri, a, b) for a, b in path_intervals(path[:, 0], path[:, 1], path[:, 2], local, ring, reach)]
+        candidate[ri, gi] = False                                       # done from its effective path
+    c_rgts = np.flatnonzero(candidate.any(axis=1))
+    if c_rgts.size:
+        sub = index[["track_segment", "track_lon", "track_lat"]].isel(rgt=list(c_rgts))   # candidate paths only
+        segs, lons, lats = sub.track_segment.values, sub.track_lon.values, sub.track_lat.values
+        for a, ri in enumerate(c_rgts):
+            for gi in np.flatnonzero(candidate[ri]):
+                found += [(ri, f, l) for f, l in path_intervals(segs[a, gi], lons[a, gi], lats[a, gi], local, ring, reach)]
+    rgt_labels, region_labels = index.rgt.values, index.region.values
+    rows = [dict(rgt=int(rgt_labels[ri]), first=f, last=l) for ri, f, l in sorted(found)]
+    unpathed_idx = sorted({*zip(*np.nonzero(unavailable)), *staged_unpathed})
+    unpathed = [(int(rgt_labels[ri]), int(region_labels[gi])) for ri, gi in unpathed_idx]
+    return pd.DataFrame(rows, columns=["rgt", "first", "last"]), unpathed
+""")
+code(r"""
+# The cap prefilter on its own: which (rgt, region) paths would be loaded
+cap, local, ring = polygon_frame(polygon)
+reach = BUFFER_M + HALF_SPACING_M
+box = index.track_box.sel(rgt=188)
+pd.DataFrame({
+    "cap radius (km)": box.sel(cap="radius_m").values / 1e3,
+    "centre to polygon centre (km)": geodesic_m(box.sel(cap="lon").values, box.sel(cap="lat").values,
+                                                 cap[0], cap[1]) / 1e3,
+    "candidate": caps_overlap((box.sel(cap="lon").values, box.sel(cap="lat").values,
+                               box.sel(cap="radius_m").values), cap, reach),
+}, index=pd.Index(index.region.values, name="region")).round(1)
+""")
+code(r"""
+intervals, unpathed = track_intervals(index, polygon, staged=staged)
+print("unpathed tracks:", unpathed)
 intervals
 """)
 
 md(r"""
 ### Step 2: intervals + time window → chunks
 
-A chunk is selected if its `[first, last]` `segment_id` range overlaps an interval on its RGT, and its `[min, max]` time overlaps the window. This uses only the index, so no data is read.
+A chunk is selected if its `[first, last]` `segment_id` range overlaps an interval on its RGT (or its track is unpathed), and its `[min, max]` time overlaps the window. Labels are read only for the RGTs that step 1 named, and a staged slot's labels replace its compacted ones. No data is read.
 """)
 code(r"""
-def select_chunks(index, intervals, start=None, end=None):
-    first = index.segment_range.sel(bound="first")
-    last = index.segment_range.sel(bound="last")
-    hit = xr.zeros_like(first, dtype=bool)
-    for iv in intervals.itertuples():
-        hit = hit | ((index.rgt == iv.rgt) & (last >= iv.first) & (first <= iv.last))
-    hit = hit & (first >= 0)                                   # chunks that hold data
-    if start is not None:
-        hit = hit & (index.time_range.sel(bound="last") >= start)
-    if end is not None:
-        hit = hit & (index.time_range.sel(bound="first") <= end)
-    return hit
+def select_chunks(index, intervals, unpathed=(), start=None, end=None):
+    dims = BEAM_SLOT_DIMS + ("chunk",)
+    hit = np.zeros(tuple(index.sizes[d] for d in dims), dtype=bool)
+    rgt_labels, region_labels = index.rgt.values, list(index.region.values)
+    wanted = {int(r) for r in intervals["rgt"]} | {int(r) for r, _ in unpathed}
+    ri = np.flatnonzero(np.isin(rgt_labels, sorted(wanted)))
+    if ri.size:
+        fields = list(index.field.values)
+        f = {k: fields.index(k) for k in FIELDS}
+        bounds = index.bounds.isel(rgt=list(ri)).values
+        recent = index.bounds_recent.isel(rgt=list(ri)).values
+        staged = (recent != FILL).any(axis=(3, 4, 5), keepdims=True)      # per slot: staged wins
+        labels = np.where(staged, recent, bounds)
+        first, last = labels[..., f["segment_first"]], labels[..., f["segment_last"]]
+        sub = np.zeros(first.shape, dtype=bool)
+        pos = {int(r): a for a, r in enumerate(rgt_labels[ri])}
+        for iv in intervals.itertuples():
+            a = pos.get(int(iv.rgt))
+            if a is not None:
+                sub[:, a] |= (last[:, a] >= iv.first) & (first[:, a] <= iv.last)
+        for r, g in unpathed:
+            if int(r) in pos and g in region_labels:
+                sub[:, pos[int(r)], region_labels.index(g)] = True
+        sub &= first != FILL
+        if start is not None:
+            sub &= labels[..., f["time_max"]] >= np.datetime64(start, "ns").astype(np.int64)
+        if end is not None:
+            sub &= labels[..., f["time_min"]] <= np.datetime64(end, "ns").astype(np.int64)
+        hit[:, ri] = sub
+    return xr.DataArray(hit, dims=dims, coords={d: index[d].values for d in BEAM_SLOT_DIMS})
 
 
-in_space = select_chunks(index, intervals)
-in_both = select_chunks(index, intervals, start, end)
+in_space = select_chunks(index, intervals, unpathed)
+in_both = select_chunks(index, intervals, unpathed, start, end)
 pd.Series({
-    "chunks in the cube": int((index.segment_range.sel(bound="first") >= 0).sum()),
+    "chunks in the cube": int((labels.sel(field="segment_first") != FILL).sum()),
     "on the track inside the polygon": int(in_space.sum()),
     "...and inside the time window": int(in_both.sum()),
+    "...of which from staged slots": sum(int(in_both.values[ci, ri, gi].sum()) for ci, ri, gi in staged),
 }).to_frame("chunks")
 """)
 
 md(r"""
 ### Step 3: read only those chunks, then mask exactly
 
-For each selected chunk, read its 10,000 positions in `along_track` for each variable, then keep the points inside the polygon and the time window. Padding drops out on its own, because its `latitude` and `delta_time` read as NaN / NaT.
+For each selected chunk, read its 10,000 positions in `along_track` for each variable, then keep the points inside the polygon (in the same local map) and the time window. Padding drops out on its own, because its `latitude` and `delta_time` read as NaN / NaT. The `x` / `y` columns are metres in the local map.
 
 Every (chunk, variable) pair is a separate ranged request, and over HTTPS each one waits about 1.5 s (NSIDC's redirect plus the CloudFront fetch). Reading them one after another, as `Dataset.load()` does variable by variable, makes 24 chunks × 6 variables take over 3 minutes, so all the requests are issued at once from a thread pool.
 """)
@@ -312,37 +519,40 @@ code(r"""
 warnings.filterwarnings("ignore", "invalid value encountered in cast", RuntimeWarning)
 
 
-def read_selection(cube, selected, polygon, variables=("h_li", "atl06_quality_summary"), start=None, end=None,
-                   max_workers=32):
+def read_selection(cube, selected, polygon, variables=("h_li", "atl06_quality_summary"),
+                   start=None, end=None, max_workers=32):
     names = ["latitude", "longitude", "delta_time", "segment_id", *variables]
     chunks = [tuple(int(v) for v in idx) for idx in zip(*np.nonzero(selected.values))]
 
-    # Each (chunk, variable) pair is one ranged request (~1.5 s over HTTPS), so issue them all at once.
     def fetch(idx, name):
         *slot, k = idx
-        region = {**dict(zip(SLOT_BEAM_DIMS, slot)), "along_track": slice(k * CHUNK, (k + 1) * CHUNK)}
+        region = {**dict(zip(BEAM_SLOT_DIMS, slot)), ALONG_TRACK: slice(k * CHUNK, (k + 1) * CHUNK)}
         return cube[name].isel(region).values
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = {(idx, name): pool.submit(fetch, idx, name) for idx in chunks for name in names}
         values = {key: f.result() for key, f in futures.items()}
 
+    _, local, ring = polygon_frame(polygon)
+    inside = PolygonPath(ring)
     parts = []
     for idx in chunks:
         *slot, k = idx
-        sel = dict(zip(SLOT_BEAM_DIMS, slot))
+        sel = dict(zip(BEAM_SLOT_DIMS, slot))
         df = pd.DataFrame({name: values[idx, name] for name in names})
         df = df[df.delta_time.notna()]
-        x, y = to_3031.transform(df.longitude.values, df.latitude.values)
-        keep = Polygon(polygon).contains_points(np.column_stack([x, y]))
+        x, y = local.forward(df.longitude.values, df.latitude.values)
+        x, y = np.asarray(x), np.asarray(y)
+        keep = inside.contains_points(np.column_stack([x, y]))
         if start is not None:
-            keep &= df.delta_time.values >= start
+            keep &= df.delta_time.values >= np.datetime64(start, "ns")
         if end is not None:
-            keep &= df.delta_time.values <= end
+            keep &= df.delta_time.values <= np.datetime64(end, "ns")
         if keep.any():
-            labels = {dim: selected[dim].values[i] for dim, i in sel.items()}
-            parts.append(df[keep].assign(x=x[keep], y=y[keep], chunk=k, **labels))
-    return pd.concat(parts, ignore_index=True)
+            parts.append(df[keep].assign(x=x[keep], y=y[keep], chunk=k,
+                                         **{d: selected[d].values[i] for d, i in sel.items()}))
+    cols = list(BEAM_SLOT_DIMS) + ["chunk", *names, "x", "y"]
+    return pd.concat(parts, ignore_index=True)[cols] if parts else pd.DataFrame(columns=cols)
 
 
 t = time.time()
@@ -356,24 +566,29 @@ md("## What was selected")
 code(r"""
 fig, (ax0, ax1) = plt.subplots(1, 2, figsize=(13, 5.5), gridspec_kw=dict(width_ratios=[1, 1.5]))
 
-# Map (EPSG:3031): the RGT path, the query square, and the points kept
-ax0.plot(index.track_x.sel(rgt=188) / 1e3, index.track_y.sel(rgt=188) / 1e3, ".", ms=2, color="0.6",
-         label="RGT 188 path (5 km samples)")
-ax0.plot(polygon[:, 0] / 1e3, polygon[:, 1] / 1e3, color="#ff2e7e", lw=2, label="query")
+# Local map of the query: the RGT path, the query square, and the points kept
+for r in index.region.values:
+    seg = index.track_segment.sel(rgt=188, region=r).values
+    ok = np.isfinite(seg)
+    px, py = local.forward(index.track_lon.sel(rgt=188, region=r).values[ok],
+                           index.track_lat.sel(rgt=188, region=r).values[ok])
+    ax0.plot(np.asarray(px) / 1e3, np.asarray(py) / 1e3, ".", ms=2, color="0.6",
+             label="RGT 188 path (5 km points)" if r == index.region.values[0] else None)
+ax0.plot(ring[:, 0] / 1e3, ring[:, 1] / 1e3, color="#ff2e7e", lw=2, label="query")
 for c, g in points.groupby("cycle"):
     ax0.plot(g.x / 1e3, g.y / 1e3, ".", ms=1, label=f"cycle {c}")
-cx, cy = polygon[:4].mean(0) / 1e3
-ax0.set(xlim=(cx - 60, cx + 60), ylim=(cy - 60, cy + 60), aspect="equal",
-        xlabel="x (km, EPSG:3031)", ylabel="y (km)", title="Points kept (cycle 6 lies exactly on cycle 5)")
+ax0.set(xlim=(-60, 60), ylim=(-60, 60), aspect="equal",
+        xlabel="x (km, local map)", ylabel="y (km)", title="Points kept (cycle 6 lies exactly on cycle 5)")
 ax0.legend(markerscale=6, fontsize=8, loc="lower left")
 
-# Index view: every chunk of gt1l, drawn by segment_id range
-first = index.segment_range.sel(bound="first", rgt=188, beam="gt1l")
-last = index.segment_range.sel(bound="last", rgt=188, beam="gt1l")
-for i, c in enumerate(index.cycle.values):
+# Index view: every chunk of gt1l, drawn by segment_id range, for the cycles in the cube
+gt1l = labels.sel(rgt=188, beam="gt1l")
+first, last = gt1l.sel(field="segment_first"), gt1l.sel(field="segment_last")
+cycles = [c for c in index.cycle.values if (first.sel(cycle=c) != FILL).any()]
+for i, c in enumerate(cycles):
     for r in index.region.values:
         f, l = first.sel(cycle=c, region=r).values, last.sel(cycle=c, region=r).values
-        for k in np.flatnonzero(f >= 0):
+        for k in np.flatnonzero(f != FILL):
             if in_both.sel(rgt=188, beam="gt1l", cycle=c, region=r)[k]:
                 colour = "#ff2e7e"
             elif in_space.sel(rgt=188, beam="gt1l", cycle=c, region=r)[k]:
@@ -383,7 +598,7 @@ for i, c in enumerate(index.cycle.values):
             ax1.barh(i, l[k] - f[k], left=f[k], height=0.7, color=colour, edgecolor="white", lw=0.5)
 for iv in intervals.itertuples():
     ax1.axvspan(iv.first, iv.last, color="#ff2e7e", alpha=0.12)
-ax1.set(yticks=range(len(index.cycle)), yticklabels=[f"cycle {c}" for c in index.cycle.values],
+ax1.set(yticks=range(len(cycles)), yticklabels=[f"cycle {c}" for c in cycles],
         xlabel="segment_id", title="gt1l chunks by segment_id: pink = read; pale pink = right place, wrong time")
 ax1.invert_yaxis()
 plt.tight_layout()
@@ -395,7 +610,7 @@ md("""
 Because a `segment_id` interval is the same ground in every cycle, the same query without a time window lines up every pass over the square. Here is mean height per cycle, for good-quality points only. Cycles 2 and 4 were pointed slightly off the track, so they sample a little different ground.
 """)
 code(r"""
-all_cycles = read_selection(cube, select_chunks(index, intervals), polygon)
+all_cycles = read_selection(cube, select_chunks(index, intervals, unpathed), polygon)
 good = all_cycles[all_cycles.atl06_quality_summary == 0]
 good.groupby("cycle").agg(date=("delta_time", "min"), points=("h_li", "size"),
                           mean_h_li=("h_li", "mean")).round({"mean_h_li": 2})
@@ -404,9 +619,10 @@ good.groupby("cycle").agg(date=("delta_time", "min"), points=("h_li", "size"),
 md("""
 ## Notes
 
-* **Precision.** Selection can't be finer than a chunk, which covers a median 200 km of track. On 30 random queries against this cube, the index read 11% more chunks than strictly needed and never missed one. The result matched a brute-force search exactly.
-* **Buffer.** A per-slot cross-track range in the index (two numbers per beam, from `y_atc`) would allow a tighter buffer than one sized for the worst pass.
-* **Keeping it current.** The index is rebuilt in full here. Because it has the cube's own slot dimensions, a granule write could update just that slot's rows in the same commit.
+* **Precision.** Selection can't be finer than a chunk, which covers a median 200 km of track. On 11 test queries against this cube (`tests/test_rgt188.py`: this square and 10 random 30 km squares on the track), the index never missed a chunk holding a point inside the polygon, checked by brute force over every point. It read about a fifth more chunks than strictly needed.
+* **Buffer.** The 7.5 km buffer covers the off-pointing seen on RGT 188. Early-mission off-pointing elsewhere may need more. A per-chunk cross-track range in the labels (from `y_atc`) would allow a per-track buffer, and a tighter one.
+* **Keeping it current.** Each granule stages its index entries in the same commit as its references, so the index is never behind the cube. Queries must pass `staged=staged_slots(session)` to see granules added since the last compaction.
+* **Compaction and storage.** Every compaction rewrites `bounds` chunks. The old versions stay in Icechunk until snapshots are expired and garbage-collected, so run that after compactions.
 """)
 
 nb["cells"] = cells

@@ -335,3 +335,53 @@ def test_read_selection_local_xy():
     assert 450 <= len(out) <= 550                               # ≈ 10 km / 20 m
     assert np.abs(out.x).max() < 5_100 and np.abs(out.y).max() < 5_100
     assert {"x", "y", "rgt", "chunk", "h_li"} <= set(out.columns)
+
+
+# ------------------------------------------------------------------ stored index, staged then compacted
+
+def test_staged_slots_wired_into_track_intervals():
+    """The real chain: stage_slot → staged_slots(session) → track_intervals(open_index(session), ...)."""
+    import icechunk
+
+    from icesat_vz.cube import CubeSpec
+    from icesat_vz.granules import Granule
+    from icesat_vz.index_store import compact_index, create_index, open_index, stage_slot, staged_slots
+
+    spec = CubeSpec(cycles=(1, 2), rgts=(188,), regions=(10,))
+    repo = icechunk.Repository.create(icechunk.in_memory_storage())
+    s = repo.writable_session("main")
+    create_index(s, spec)
+    s.commit("index")
+
+    seg, lon, lat = geodesic_track(55.8, -78.5, 180.0, 23, seg0=1_000_000)
+    samples = np.full((spec.along_track // TRACK_SPACING, 3), np.nan)
+    samples[: seg.size] = np.column_stack([seg, lon, lat])
+    labels = np.full((len(spec.beams), spec.along_track // CHUNK, len(FIELDS)), FILL, dtype=np.int64)
+    for k in range(2):                       # chunk 0 holds the polygon's segments, chunk 1 lies 200 km on
+        labels[:, k] = label(1_000_000 + k * 10_000, 1_009_999 + k * 10_000, 400, 401)
+    t = np.datetime64("2019-02-05", "ns")
+    name = "ATL06_20190205000000_01880210_007_01.h5"
+    g = Granule(name=name, url="https://x/" + name, cycle=2, rgt=188, region=10, version=7, revision=1,
+                begin=t, end=t)
+    s = repo.writable_session("main")
+    stage_slot(s, spec, g, labels, samples)
+    s.commit("stage cycle 2")
+
+    polygon = square(55.8, -79.0, 50)
+    session = repo.readonly_session("main")
+    index = open_index(session)
+    staged = staged_slots(session)
+    assert staged == [(1, 0, 0)]
+    assert query.track_intervals(index, polygon)[0].empty      # without staged= the granule is invisible
+    iv, unpathed = query.track_intervals(index, polygon, staged=staged)
+    assert unpathed == [] and list(iv["rgt"]) == [188]
+    hit = query.select_chunks(index, iv, unpathed)
+    assert hit.sel(cycle=2).values[..., 0].all() and int(hit.values.sum()) == len(spec.beams)
+
+    compact_index(repo)
+    session = repo.readonly_session("main")
+    assert staged_slots(session) == []
+    iv2, unpathed2 = query.track_intervals(open_index(session), polygon, staged=staged_slots(session))
+    pd.testing.assert_frame_equal(iv2, iv)
+    assert unpathed2 == []
+    assert (query.select_chunks(open_index(session), iv2, unpathed2) == hit).all()
