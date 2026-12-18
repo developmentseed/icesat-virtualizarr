@@ -25,7 +25,7 @@ The notebook needs none of this repo's code. The first cell installs any pinned 
 You need:
 
 * **An Earthdata login** (https://urs.earthdata.nasa.gov). The login cell tries `EARTHDATA_TOKEN` (or `EARTHDATA_USERNAME` / `EARTHDATA_PASSWORD`), then `~/.netrc`. If neither is set, which is usual on a fresh hub, it asks for a token, or for your username and password if you leave the token blank.
-* **A way to reach the chunks**, set with `ATL06_ACCESS` or by editing `ACCESS` below. `"https"` works from anywhere. `"s3"` reads NSIDC's bucket directly. It's faster and skips NSIDC's HTTPS redirect service, but it only works from AWS `us-west-2`, which is where VEDA's hub runs.
+* **A way to reach the chunks**, set with `ATL06_ACCESS` or by editing `ACCESS` below. `"https"` works from anywhere. `"s3"` reads NSIDC's bucket directly. It's faster and skips NSIDC's HTTPS redirect service, but it only works from AWS `us-west-2`, which is where VEDA's hub runs. `"local"` reads a copy of the granules from the folder named by `ATL06_MIRROR` (laid out `<mirror>/007/YYYY/MM/DD/<granule>.h5`), with no network access to NSIDC; it is the default when `ATL06_MIRROR` is set.
 {what_you_need_extra}
 """.strip()
 

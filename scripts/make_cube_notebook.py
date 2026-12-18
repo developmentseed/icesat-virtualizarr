@@ -91,6 +91,11 @@ REPO_PATH = Path(os.environ.get("ATL06_CUBE", DATA_DIR / "atl06_rgt0188.icechunk
 # "s3" only in AWS us-west-2, "local" for a copy of the granules in ATL06_MIRROR.
 ACCESS = os.environ.get("ATL06_ACCESS", "local" if os.environ.get("ATL06_MIRROR") else "https")
 MIRROR = os.environ.get("ATL06_MIRROR")
+if ACCESS == "local" and not MIRROR:
+    raise ValueError("ATL06_ACCESS=local reads the granules from a local copy: set ATL06_MIRROR to its folder")
+# Icechunk logs warnings about its local-filesystem storage (unsafe for concurrent commits, and
+# conditional-write settings) on every open. One writer at a time here, so show only its errors.
+icechunk.set_logs_filter("error")
 """)
 
 md(LOGIN_MD + "\n\nThen pick the obstore store that fetches whole granules for parsing. With `ACCESS = \"s3\"` it is an `S3Store` on NSIDC's bucket, whose `EarthdataS3CredentialProvider` gets temporary keys for this login and renews them before they expire. Otherwise it is an `HTTPStore`, where `http_client_options(auth)` turns the login into a bearer-token header. With `ACCESS = \"local\"` it is a `LocalStore` on the mirror: granule `…/ATLAS/ATL06/<rest>` is read from `<ATL06_MIRROR>/<rest>`. The references written into the cube are the same whichever source was used, because they are made relative (`vcc://atl06/<rest>`) before writing.")
@@ -214,7 +219,7 @@ md(r"""
 
 Parsing reads many small pieces of HDF5 metadata. Fetched one at a time, each would be a separate request (over HTTPS, redirected through Earthdata Login), which takes minutes per granule. Instead, obspec-utils fetches the **whole file once**:
 
-* `CachingReadableStore` wraps the fetch store (`source`: HTTPS or S3, set by `ACCESS`). The first read downloads the whole object into memory, and every later read (including the byte ranges VirtualiZarr asks for) is served from that copy.
+* `CachingReadableStore` wraps the fetch store (`source`: HTTPS, S3 or the local mirror, set by `ACCESS`). The first read downloads the whole object into memory, and every later read (including the byte ranges VirtualiZarr asks for) is served from that copy.
 * `EagerStoreReader` is the file handler VirtualiZarr's `HDFParser` opens the file with. Passing it the file size skips a HEAD request on every open: the cache doesn't cache HEAD requests, and a granule is opened 13 times (6 beams × 2 groups, plus `orbit_info`).
 
 The references still point at the URL the granule was fetched from. Before writing, each one is made **relative**, `vcc://atl06/<version>/<yyyy>/<mm>/<dd>/<file>.h5`. Section 8 shows how that path gets resolved to HTTPS, S3 or a local copy when the store is opened.
@@ -449,6 +454,7 @@ The template also gets an empty **track index**, a group named `index`. It answe
 
 * **Chunk labels.** For every 10,000-segment chunk: its first and last `segment_id` and its earliest and latest time (4 numbers, `-1` = no chunk).
 * **The track's path.** A point every 250 segments (5 km) along the centre of the track (`segment`, `lon`, `lat`), and a **bounding cap** around each region's path: a centre and a radius in metres. A cap works everywhere on the globe, including at the poles and across ±180°, where a lon/lat rectangle breaks.
+* **The track's extent.** The first and last `segment_id` over all the track's chunk labels, every beam and cycle. Path points exist only where the centre beams have data, but other beams can reach further (or have data across a gap in the centre beams); the extent tells a query how far beyond its path points a track goes.
 
 Each comes in two forms, *staged* and *compacted*:
 
@@ -459,6 +465,7 @@ index/
   bounds         (cycle, rgt, region, beam, chunk, field)  compacted labels: one chunk per 8 cycles × 1 RGT
   track_segment, track_lon, track_lat  (rgt, region, sample)   the path, built by compaction
   track_box      (rgt, region, cap)                            the path's bounding cap
+  track_extent   (rgt, region, end)                            first and last segment_id over all labels
 ```
 
 Adding a granule writes only its own staged chunks, so it never rewrites a chunk shared with other granules. Compaction (section 7) later merges the staged chunks into the big ones, which keeps queries to a few reads. Every array starts empty: only its metadata is stored.
@@ -500,11 +507,12 @@ def create_index(session, spec):
     for name in ("track_segment", "track_lon", "track_lat"):
         make(name, (nr, ng, ns), (1, ng, ns), ("rgt", "region", "sample"), "float64", np.nan)
     make("track_box", (nr, ng, len(CAPS)), (1, ng, len(CAPS)), ("rgt", "region", "cap"), "float64", np.nan)
+    make("track_extent", (nr, ng, 2), (1, ng, 2), ("rgt", "region", "end"), "int64", FILL)
 
     coords = {"cycle": np.array(spec.cycles, dtype=np.int16), "rgt": np.array(spec.rgts, dtype=np.int16),
               "region": np.array(spec.regions, dtype=np.int16), "beam": np.array(spec.beams, dtype=str),
               "field": np.array(FIELDS, dtype=str), "pfield": np.array(PFIELDS, dtype=str),
-              "cap": np.array(CAPS, dtype=str)}
+              "cap": np.array(CAPS, dtype=str), "end": np.array(["first", "last"], dtype=str)}
     for name, values in coords.items():
         arr = g.create_array(name, shape=values.shape, dtype=values.dtype if values.dtype.kind != "U" else str,
                              dimension_names=(name,), overwrite=True)
@@ -838,7 +846,7 @@ md(r"""
 Staging keeps writes small, but a query over many cycles would have to read one chunk per granule. `compact_index` merges what is staged, in one commit:
 
 1. **Labels.** Staged slots are grouped by (block of 8 cycles, RGT). For each group, the `bounds` chunk is read once, the staged rows are copied in, and it is written once.
-2. **Paths.** For each staged (RGT, region), path points it doesn't have yet are added, each at the median, across the staged cycles, of that point's position (unit-vector median). Points already on the path never move. The bounding cap (`track_box`) is recomputed over the whole path. The first compaction *builds* the paths; later ones only *extend* them where a new granule reaches further.
+2. **Paths.** For each staged (RGT, region), the extent (`track_extent`) grows to cover the staged labels; it never shrinks. Path points the track doesn't have yet are added, each at the median, across the staged cycles, of that point's position (unit-vector median). Points already on the path never move. The bounding cap (`track_box`) is recomputed over the whole path, its radius grown by 20 m for each segment of the longest stretch one path point answers for (the overhang past an end point, or half the largest gap between points; see section 11). The first compaction *builds* the paths; later ones only *extend* them where a new granule reaches further.
 3. **Clean up.** The staged chunks are deleted.
 
 ```
@@ -883,6 +891,49 @@ def merge_path(existing, samples):
     return path, ("extended" if old.size else "built")
 
 
+SEGMENT_M = 20.0                    # along-track length of one segment_id step
+
+
+def label_extent(labels):
+    # [min segment_first, max segment_last] over the non-fill chunk labels; [FILL, FILL] if none
+    labels = np.asarray(labels)
+    ok = labels[..., 0] != FILL
+    if not ok.any():
+        return np.array([FILL, FILL], dtype=np.int64)
+    return np.array([labels[..., 0][ok].min(), labels[..., 1][ok].max()], dtype=np.int64)
+
+
+def grow_extent(extent, *others):
+    # Union of [first, last] segment extents; unknown ones ([FILL, FILL]) are ignored.
+    known = [np.asarray(e, dtype=np.int64) for e in (extent, *others) if np.asarray(e)[0] != FILL]
+    if not known:
+        return np.array([FILL, FILL], dtype=np.int64)
+    return np.array([min(e[0] for e in known), max(e[1] for e in known)], dtype=np.int64)
+
+
+def marker_spans(seg, extent):
+    # Per path point: (lo, hi, span). Every segment of the extent is answered for by one point:
+    # an interior segment by the nearer neighbouring point (up to half the gap), a segment past
+    # either end by the end point (the whole overhang). span = the most segments a point answers
+    # for on either side, at least half a spacing; [lo, hi] = its neighbours, or the extent ends.
+    seg = np.asarray(seg, dtype=np.int64)
+    first, last = (int(v) for v in extent)
+    start = min(first, int(seg[0])) if first != FILL else int(seg[0]) - TRACK_SPACING
+    stop = max(last, int(seg[-1])) if last != FILL else int(seg[-1]) + TRACK_SPACING
+    half_gap = np.diff(seg) / 2
+    left = np.r_[seg[0] - start, half_gap]
+    right = np.r_[half_gap, stop - seg[-1]]
+    span = np.maximum(np.maximum(left, right), TRACK_SPACING / 2)
+    return np.r_[start, seg[:-1]], np.r_[seg[1:], stop], span
+
+
+def track_cap(path, extent):
+    # The path's bounding cap, its radius grown by SEGMENT_M x the largest span (overhang or half gap),
+    # so the cap test keeps every path whose points the query could count as hits.
+    lon, lat, radius = bounding_cap(path[:, 1], path[:, 2])
+    return lon, lat, radius + SEGMENT_M * float(marker_spans(path[:, 0], extent)[2].max())
+
+
 def compact_index(repo, message="Compact index"):
     session = repo.writable_session("main")
     slots = staged_slots(session)
@@ -904,23 +955,32 @@ def compact_index(repo, message="Compact index"):
             block[ci - c0, gi] = recent[ci, ri, gi]
         bounds[c0:c1, ri] = block
 
-    # 2. paths and caps of the staged (rgt, region)s
+    # 2. extents, paths and caps of the staged (rgt, region)s
     arrs = [index_array(session, f"track_{f}") for f in PFIELDS]
-    box_arr = index_array(session, "track_box")
+    box_arr, ext_arr = index_array(session, "track_box"), index_array(session, "track_extent")
     rgt_labels, region_labels = index_array(session, "rgt")[:], index_array(session, "region")[:]
     by_track = defaultdict(list)
     for ci, ri, gi in slots:
         by_track[(ri, gi)].append(ci)
     built, extended, unavailable = 0, 0, []
     for (ri, gi), cis in sorted(by_track.items()):
+        staged_labels = [recent[ci, ri, gi] for ci in cis]
+        old_ext = ext_arr[ri, gi]
+        ext = grow_extent(old_ext, *map(label_extent, staged_labels))
+        ext_grew = not np.array_equal(ext, old_ext)
+        if ext_grew:
+            ext_arr[ri, gi] = ext                       # grown only, unavailable tracks too
         if np.isposinf(box_arr[ri, gi, CAPS.index("radius_m")]):
             continue                                    # unavailable stays unavailable
         existing = np.column_stack([a[ri, gi] for a in arrs])
+        old = existing[np.isfinite(existing[:, 0])]
         path, kind = merge_path(existing, [track_recent[ci, ri, gi] for ci in cis])
         if path is None:
-            pathless = not np.isfinite(existing[:, 0]).any()
-            labelled = any((recent[ci, ri, gi] != FILL).any() for ci in cis)
-            if not (pathless and labelled):
+            if len(old):                                # same path: its cap still grows with the extent
+                if ext_grew:
+                    box_arr[ri, gi] = track_cap(old, ext)
+                continue
+            if not any((lab != FILL).any() for lab in staged_labels):
                 continue
         out = np.full((ns, len(PFIELDS)), np.nan)
         box = (np.nan, np.nan, np.inf)
@@ -928,14 +988,14 @@ def compact_index(repo, message="Compact index"):
             unavailable.append((int(rgt_labels[ri]), int(region_labels[gi])))
         else:
             out[: len(path)] = path
-            box = bounding_cap(path[:, 1], path[:, 2])
+            box = track_cap(path, ext)
             built += kind == "built"
             extended += kind == "extended"
         for k, a in enumerate(arrs):
             a[ri, gi] = out[:, k]
         box_arr[ri, gi] = box
 
-    # 3. delete the staged chunks
+    # 3. delete the staged chunks. delete_dir matches whole path components: c/1/0/2 never takes c/1/0/20
     for ci, ri, gi in slots:
         for name in ("bounds_recent", "track_recent"):
             sync(session.store.delete_dir(f"{GROUP}/{name}/c/{ci}/{ri}/{gi}"))
@@ -981,6 +1041,8 @@ code(r"""
 idx = open_index(repo.readonly_session("main"))
 caps = idx.track_box.sel(rgt=188).to_pandas()
 caps["path points"] = np.isfinite(idx.track_segment.sel(rgt=188)).sum("sample").values
+caps["last point"] = idx.track_segment.sel(rgt=188).max("sample").values.astype(int)
+caps[["extent first", "extent last"]] = idx.track_extent.sel(rgt=188).values
 display(caps.round(3))
 
 fig, ax = plt.subplots(figsize=(5, 5))
@@ -1143,9 +1205,9 @@ polygon, time window
 
 **A local map per query.** Distances and inside tests are done in an *azimuthal equidistant* map centred on the polygon's cap: distances from the centre are true, and nearby distances are very close to true, wherever on Earth the polygon is. There is no fixed projection, so the same code works in Antarctica, Greenland or across ±180°. Polygon edges are straight lines in this map, which is a good approximation of the true edges for polygons up to a few hundred km. Larger polygons are out of scope.
 
-**Why nothing is missed.** A beam can be up to about 7 km from the track's centre (more when the satellite points off-track), so stage 1 keeps path points within 7.5 km of the polygon, plus half the 5 km point spacing, and pads each run of points by one spacing. The cap test uses the same margin.
+**Why nothing is missed.** A beam can be up to about 7 km from the track's centre (more when the satellite points off-track), so stage 1 keeps path points within a 7.5 km buffer of the polygon, plus the stretch of track each point answers for. Path points exist only where the centre beams have data, but every segment of the track's extent is answered for by one point: between points by the nearer one (half the gap: 2.5 km with the usual 5 km spacing), past either end of the path by the end point (the whole overhang to the extent's end). A segment is 20 m of track, and a stretch of track is at least as long as the straight distance between its ends, so a point answering for *n* segments lies within 20 m × *n* of all of them. A run of hit points gives an interval from the point before it to the point after it (or to the extent's ends). The cap test uses the same margins, through caps grown at compaction.
 
-**Staged granules count too.** A query passes `staged=staged_slots(session)`. For a track with staged granules, stage 1 merges their path points into the path exactly as compaction will (`merge_path`), and stage 2 uses a staged slot's labels in place of its compacted ones. So a granule is found as soon as it is committed, before any compaction. Without `staged`, a granule added since the last compaction would be invisible until the next one.
+**Staged granules count too.** A query must pass `staged=staged_slots(session)`: it is a required argument. For a track with staged granules, stage 1 merges their path points into the path exactly as compaction will (`merge_path`), and stage 2 uses a staged slot's labels in place of its compacted ones; their labels also grow the track's extent. So a granule is found as soon as it is committed, before any compaction. Without the staged slots, a granule added since the last compaction would be invisible until the next one.
 
 First the local map and the polygon helpers:
 """)
@@ -1196,13 +1258,23 @@ def polygon_frame(polygon):
     return cap, local, np.vstack([xy, xy[:1]])
 """)
 md(r"""
-**Stage 1.** The cap test picks the candidate (RGT, region) paths, and only those are loaded. Tracks with staged granules are tested on their *effective* path (compacted path plus staged points, with a cap recomputed from it). Each candidate's path points are projected to the local map; runs of points inside or near the polygon become `segment_id` intervals. A track may cross a polygon more than once, so one track can give several intervals.
+**Stage 1.** The cap test picks the candidate (RGT, region) paths, and only those are loaded. Tracks with staged granules are tested on their *effective* path and extent (compacted path plus staged points, extent grown by the staged labels, and a cap recomputed from both). Each candidate's path points are projected to the local map; runs of points inside or near the polygon become `segment_id` intervals. A track may cross a polygon more than once, so one track can give several intervals.
 
 Tracks without a usable path are returned as `unpathed`: unavailable ones (cap radius +inf), and staged ones whose merged path would overflow or has no point at all. Stage 2 selects all their chunks.
 """)
 code(r"""
 BUFFER_M = 7_500
-HALF_SPACING_M = TRACK_SPACING * 20 / 2      # segments are 20 m apart: 2.5 km
+HALF_SPACING_M = TRACK_SPACING * SEGMENT_M / 2      # 2.5 km
+EARTH_R = 6_371_000.0
+
+
+def effective_extents(index, staged):
+    # track_extent grown by the labels of the staged slots (one bounds_recent chunk each)
+    extent = index.track_extent.values.copy()
+    for ci, ri, gi in staged:
+        recent = index.bounds_recent.isel(cycle=int(ci), rgt=int(ri), region=int(gi)).values
+        extent[ri, gi] = grow_extent(extent[ri, gi], label_extent(recent))
+    return extent
 
 
 def effective_paths(index, staged, unavailable):
@@ -1227,36 +1299,43 @@ def effective_paths(index, staged, unavailable):
     return paths, unpathed
 
 
-def path_intervals(seg, lon, lat, local, ring, reach):
-    # [(first, last)] segment intervals of one path's points inside or within `reach` of the ring
+def path_intervals(seg, lon, lat, extent, local, ring, buffer_m):
+    # [(first, last)] segment intervals of one path whose points are inside or near the ring
     ok = np.isfinite(seg) & np.isfinite(lon) & np.isfinite(lat)
     if not ok.any():
         return []
     seg = seg[ok].astype(np.int64)
+    lo, hi, span = marker_spans(seg, extent)
     x, y = local.forward(lon[ok], lat[ok])
     x, y = np.asarray(x), np.asarray(y)
+    # map distances overstate true ones by at most rho/sin(rho), at the farther of the point and the polygon
+    rho = np.maximum(np.hypot(x, y), np.hypot(ring[:, 0], ring[:, 1]).max()) / EARTH_R
+    scale = 1 / np.sinc(np.minimum(rho, np.pi / 2) / np.pi)
     hit = PolygonPath(ring).contains_points(np.column_stack([x, y]))
-    hit |= distance_to_ring(x, y, ring) <= reach
+    hit |= distance_to_ring(x, y, ring) <= (buffer_m + SEGMENT_M * span) * scale
     edges = np.flatnonzero(np.diff(np.r_[0, hit.astype(int), 0]))      # contiguous runs of hits
-    return [(int(seg[s]) - TRACK_SPACING, int(seg[e]) + TRACK_SPACING) for s, e in zip(edges[::2], edges[1::2] - 1)]
+    return [(int(lo[s]), int(hi[e])) for s, e in zip(edges[::2], edges[1::2] - 1)]
 
 
-def track_intervals(index, polygon, staged=(), buffer_m=BUFFER_M):
+def track_intervals(index, polygon, *, staged, buffer_m=BUFFER_M):
+    # staged: staged_slots(session), required, so a query can't silently miss staged granules
     cap, local, ring = polygon_frame(polygon)
     reach = buffer_m + HALF_SPACING_M
     box = index.track_box.values                                        # (rgt, region, cap)
     clon, clat, rad = (box[..., CAPS.index(k)].copy() for k in CAPS)
     unavailable = np.isposinf(rad)
+    extent = effective_extents(index, staged)                           # (rgt, region, 2)
 
     staged_paths, staged_unpathed = effective_paths(index, staged, unavailable)
     for (ri, gi), path in staged_paths.items():
-        clon[ri, gi], clat[ri, gi], rad[ri, gi] = bounding_cap(path[:, 1], path[:, 2])
+        clon[ri, gi], clat[ri, gi], rad[ri, gi] = track_cap(path, extent[ri, gi])
     candidate = caps_overlap((clon, clat, rad), cap, reach)              # NaN centre -> False
 
     found = []                                                          # (ri, first, last)
     for (ri, gi), path in staged_paths.items():
         if candidate[ri, gi]:
-            found += [(ri, a, b) for a, b in path_intervals(path[:, 0], path[:, 1], path[:, 2], local, ring, reach)]
+            found += [(ri, a, b) for a, b in
+                      path_intervals(path[:, 0], path[:, 1], path[:, 2], extent[ri, gi], local, ring, buffer_m)]
         candidate[ri, gi] = False                                       # done from its effective path
     c_rgts = np.flatnonzero(candidate.any(axis=1))
     if c_rgts.size:
@@ -1264,7 +1343,8 @@ def track_intervals(index, polygon, staged=(), buffer_m=BUFFER_M):
         segs, lons, lats = sub.track_segment.values, sub.track_lon.values, sub.track_lat.values
         for a, ri in enumerate(c_rgts):
             for gi in np.flatnonzero(candidate[ri]):
-                found += [(ri, f, l) for f, l in path_intervals(segs[a, gi], lons[a, gi], lats[a, gi], local, ring, reach)]
+                found += [(ri, f, l) for f, l in
+                          path_intervals(segs[a, gi], lons[a, gi], lats[a, gi], extent[ri, gi], local, ring, buffer_m)]
     rgt_labels, region_labels = index.rgt.values, index.region.values
     rows = [dict(rgt=int(rgt_labels[ri]), first=f, last=l) for ri, f, l in sorted(found)]
     unpathed_idx = sorted({*zip(*np.nonzero(unavailable)), *staged_unpathed})
@@ -1454,7 +1534,7 @@ md(r"""
 - Five flag variables pad with 0, a legitimate value. Select on lat/lon/time first, or trim with `n_segments`.
 - Along-track index *i* is **not** the same place on the ground in different cycles: only segments with a valid fit are stored. Use `segment_id` to line cycles up (see `atl06_track_selection.ipynb`).
 - References are relative (`vcc://atl06/...`). VirtualiZarr's container check doesn't recognize `vcc://`, so writes pass `validate_containers=False`, and Icechunk resolves the paths.
-- Queries must pass `staged=staged_slots(session)`, or granules added since the last compaction are missed.
+- Queries must pass `staged=staged_slots(session)` (a required argument), or granules added since the last compaction are missed.
 - Every compaction rewrites `bounds` chunks. Older versions stay in Icechunk until snapshots are expired and garbage-collected; schedule that alongside compaction.
 - One writer at a time: compaction running beside an add would conflict.
 
