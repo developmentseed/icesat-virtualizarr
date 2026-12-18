@@ -30,8 +30,13 @@ EARTH_R = 6_371_000.0
 def store():
     repo = iv.open_repo(str(CUBE), access="local", mirror=MIRROR)
     session = repo.readonly_session("main")
-    cube = iv.open_cube(session).to_dataset()
+    tree = iv.open_cube(session)
+    if "index" not in tree.groups and "/index" not in tree.groups:
+        pytest.skip(f"{CUBE} has no index group: re-run notebooks/atl06_virtual_cube.ipynb")
+    cube = tree.to_dataset()
     index = iv.open_index(session)
+    if "track_extent" not in index:
+        pytest.skip(f"{CUBE} predates track_extent: re-run notebooks/atl06_virtual_cube.ipynb")
     return session, cube, index
 
 
@@ -95,14 +100,42 @@ def query_polygons(index, n_random=10, seed=188):
     return polys
 
 
-def test_query_no_miss(store, positions):
-    session, _, index = store
+def assert_no_miss(session, index, positions, polygons):
     staged = staged_slots(session)
-    for polygon in query_polygons(index):
+    for polygon in polygons:
         intervals, unpathed = track_intervals(index, polygon, staged=staged)
         selected = select_chunks(index, intervals, unpathed)
         chosen = {tuple(int(v) for v in idx) for idx in zip(*np.nonzero(selected.values))}
         needed = brute_force_chunks(positions, polygon)
         assert needed, f"no points inside {polygon[0]}: the square should lie on the track"
         missed = needed - chosen
-        assert not missed, f"missed {sorted(missed)} for square at {polygon.mean(0)}"
+        assert not missed, f"missed {len(missed)} chunk(s) {sorted(missed)[:5]} for square at {polygon.mean(0)}"
+
+
+def test_query_no_miss(store, positions):
+    session, _, index = store
+    assert_no_miss(session, index, positions, query_polygons(index))
+
+
+def data_point_polygons(positions, n_random=60, size_km=0.5, seed=1880):
+    """Small squares on real points of every beam: each (slot, beam)'s first and last valid
+    point, where the data reach past the centre-beam path, plus random points of all beams."""
+    rng = np.random.default_rng(seed)
+    polys = []
+    for lon, lat in positions.values():
+        ok = np.flatnonzero(np.isfinite(lon) & np.isfinite(lat))
+        for j in (ok[0], ok[-1]):
+            polys.append(square(float(lon[j]), float(lat[j]), size_km))
+    keys = list(positions)
+    for i in rng.integers(0, len(keys), n_random):
+        lon, lat = positions[keys[i]]
+        ok = np.flatnonzero(np.isfinite(lon) & np.isfinite(lat))
+        j = rng.choice(ok)
+        polys.append(square(float(lon[j]), float(lat[j]), size_km))
+    return polys
+
+
+def test_query_no_miss_on_data_points(store, positions):
+    """No miss for squares away from the path markers: beam ends, overhangs and interior gaps."""
+    session, _, index = store
+    assert_no_miss(session, index, positions, data_point_polygons(positions))
