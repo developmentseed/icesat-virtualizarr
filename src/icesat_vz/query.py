@@ -118,7 +118,7 @@ def _intervals(seg, lon, lat, extent, local: LocalMap, ring: np.ndarray, buffer_
     # Map distances overstate true ones by at most the aeqd scale ρ/sin ρ at the farther
     # end of the straight map segment (map radius is convex along it, so its ends bound it).
     rho = np.maximum(np.hypot(x, y), np.hypot(ring[:, 0], ring[:, 1]).max()) / EARTH_R
-    scale = np.where(rho > 0, rho / np.sin(np.minimum(rho, np.pi / 2)), 1.0)
+    scale = 1 / np.sinc(np.minimum(rho, np.pi / 2) / np.pi)  # ρ/sin ρ, 1 at ρ = 0
     hit = Path(ring).contains_points(np.column_stack([x, y]))
     hit |= distance_to_ring(x, y, ring) <= (buffer_m + SEGMENT_M * span) * scale
     # contiguous runs of hit markers → intervals (a track may cross a polygon more than once)
