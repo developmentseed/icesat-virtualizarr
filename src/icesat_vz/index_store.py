@@ -22,11 +22,14 @@ GROUP = "index"
 CYCLE_BLOCK = 8
 PFIELDS = ("segment", "lon", "lat")
 CAPS = ("lon", "lat", "radius_m")
+ENDS = ("first", "last")
+SEGMENT_M = 20.0  # along-track length of one segment_id step
 
 BOUNDS_DIMS = ("cycle", "rgt", "region", "beam", "chunk", "field")
 TRACK_RECENT_DIMS = ("cycle", "rgt", "region", "sample", "pfield")
 TRACK_DIMS = ("rgt", "region", "sample")
 TRACK_BOX_DIMS = ("rgt", "region", "cap")
+TRACK_EXTENT_DIMS = ("rgt", "region", "end")
 
 
 def n_samples(spec: CubeSpec) -> int:
@@ -60,6 +63,7 @@ def create_index(session: Session, spec: CubeSpec) -> None:
     for name in ("track_segment", "track_lon", "track_lat"):
         make(name, (nr, ng, ns), (1, ng, ns), TRACK_DIMS, "float64", np.nan)
     make("track_box", (nr, ng, len(CAPS)), (1, ng, len(CAPS)), TRACK_BOX_DIMS, "float64", np.nan)
+    make("track_extent", (nr, ng, len(ENDS)), (1, ng, len(ENDS)), TRACK_EXTENT_DIMS, "int64", FILL)
 
     coords = {
         "cycle": np.array(spec.cycles, dtype=np.int16),
@@ -69,6 +73,7 @@ def create_index(session: Session, spec: CubeSpec) -> None:
         "field": np.array(FIELDS, dtype=str),
         "pfield": np.array(PFIELDS, dtype=str),
         "cap": np.array(CAPS, dtype=str),
+        "end": np.array(ENDS, dtype=str),
     }
     for name, values in coords.items():
         arr = g.create_array(name, shape=values.shape, dtype=values.dtype if values.dtype.kind != "U" else str,
@@ -148,12 +153,64 @@ def merge_path(existing: np.ndarray, samples: list[np.ndarray]) -> tuple[np.ndar
     return path, ("extended" if old.size else "built")
 
 
+def label_extent(labels: np.ndarray) -> np.ndarray:
+    """``[min segment_first, max segment_last]`` over the non-fill chunk labels ``(..., field)``; ``[FILL, FILL]`` if none."""
+    labels = np.asarray(labels)
+    ok = labels[..., 0] != FILL
+    if not ok.any():
+        return np.array([FILL, FILL], dtype=np.int64)
+    return np.array([labels[..., 0][ok].min(), labels[..., 1][ok].max()], dtype=np.int64)
+
+
+def grow_extent(extent: np.ndarray, *others: np.ndarray) -> np.ndarray:
+    """Union of segment extents ``[first, last]``; ``[FILL, FILL]`` (unknown) entries are ignored."""
+    known = [np.asarray(e, dtype=np.int64) for e in (extent, *others) if np.asarray(e)[0] != FILL]
+    if not known:
+        return np.array([FILL, FILL], dtype=np.int64)
+    return np.array([min(e[0] for e in known), max(e[1] for e in known)], dtype=np.int64)
+
+
+def marker_spans(seg: np.ndarray, extent: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """For a path's sorted marker segments: ``(lo, hi, span)``, one value per marker.
+
+    Every segment of the track's ``extent`` (``[first, last]`` over all its labels) is
+    *answered for* by one marker: an interior segment by the nearer of its two
+    neighbouring markers (up to half the gap), a segment before the first or after the
+    last marker by that end marker (the whole overhang). ``span`` is the largest number
+    of segments a marker answers for on either side, at least ``TRACK_SPACING / 2``;
+    ``lo`` / ``hi`` are the neighbouring markers' segments, or the extent ends for the
+    end markers, so ``[lo, hi]`` holds every segment the marker answers for. With an
+    unknown extent (``FILL``) the ends are taken one ``TRACK_SPACING`` past the end markers.
+    """
+    seg = np.asarray(seg, dtype=np.int64)
+    first, last = (int(v) for v in extent)
+    start = min(first, int(seg[0])) if first != FILL else int(seg[0]) - TRACK_SPACING
+    stop = max(last, int(seg[-1])) if last != FILL else int(seg[-1]) + TRACK_SPACING
+    half_gap = np.diff(seg) / 2
+    left = np.r_[seg[0] - start, half_gap]
+    right = np.r_[half_gap, stop - seg[-1]]
+    span = np.maximum(np.maximum(left, right), TRACK_SPACING / 2)
+    return np.r_[start, seg[:-1]], np.r_[seg[1:], stop], span
+
+
+def track_cap(path: np.ndarray, extent: np.ndarray) -> tuple[float, float, float]:
+    """Bounding cap of a path ``(m, 3)``, its radius grown by ``SEGMENT_M`` × the largest overhang
+    or half gap (in segments, from ``marker_spans``), so the cap test keeps every marker that
+    ``query.track_intervals`` could count as a hit. Shared by compaction and the query."""
+    lon, lat, radius = bounding_cap(path[:, 1], path[:, 2])
+    _, _, span = marker_spans(path[:, 0], extent)
+    return lon, lat, radius + SEGMENT_M * float(span.max())
+
+
 def compact_index(repo: Repository, message: str = "Compact index") -> dict | None:
     """Merge staged slots into the cycle-block ``bounds`` and build or extend track paths.
 
-    For each staged ``(rgt, region)``, markers missing from its path (all of them if it
-    has none) are added at the unit-vector median of the staged samples; existing
-    markers never move, and ``track_box`` is recomputed over the whole path. If the
+    For each staged ``(rgt, region)``, ``track_extent`` grows to cover the staged labels
+    (never shrinks; also for unavailable tracks), and markers missing from its path (all
+    of them if it has none) are added at the unit-vector median of the staged samples;
+    existing markers never move, and ``track_box`` is recomputed over the whole path
+    with ``track_cap`` (grown by the largest overhang or half gap) whenever the path or
+    the extent changed. If the
     path would exceed ``n_samples`` markers, that ``(rgt, region)``'s path is set to
     NaN (any existing path is cleared), its ``track_box`` to ``(NaN, NaN, +inf)``, and
     it is listed in ``paths_unavailable`` as ``(rgt, region)`` labels; queries treat
@@ -193,6 +250,7 @@ def compact_index(repo: Repository, message: str = "Compact index") -> dict | No
 
     arrs = [_array(session, f"track_{f}") for f in PFIELDS]
     box_arr = _array(session, "track_box")
+    ext_arr = _array(session, "track_extent")
     rgt_labels = _array(session, "rgt")[:]
     region_labels = _array(session, "region")[:]
     by_track: dict[tuple[int, int], list[int]] = defaultdict(list)
@@ -200,14 +258,23 @@ def compact_index(repo: Repository, message: str = "Compact index") -> dict | No
         by_track[(ri, gi)].append(ci)
     built, extended, unavailable = 0, 0, []
     for (ri, gi), cis in sorted(by_track.items()):
+        staged_labels = [recent[ci, ri, gi] for ci in cis]
+        old_ext = ext_arr[ri, gi]
+        ext = grow_extent(old_ext, *map(label_extent, staged_labels))
+        ext_grew = not np.array_equal(ext, old_ext)
+        if ext_grew:
+            ext_arr[ri, gi] = ext  # grown only, also for unavailable tracks (harmless)
         if np.isposinf(box_arr[ri, gi, CAPS.index("radius_m")]):
             continue  # sticky: unavailable tracks stay pathless
         existing = np.column_stack([a[ri, gi] for a in arrs])
+        old = existing[np.isfinite(existing[:, 0])]
         path, kind = merge_path(existing, [track_recent[ci, ri, gi] for ci in cis])
         if path is None:
-            pathless = not np.isfinite(existing[:, 0]).any()
-            labelled = any((recent[ci, ri, gi] != FILL).any() for ci in cis)
-            if not (pathless and labelled):
+            if len(old):  # path unchanged: its cap still grows with the extent
+                if ext_grew:
+                    box_arr[ri, gi] = track_cap(old, ext)
+                continue
+            if not any((lab != FILL).any() for lab in staged_labels):
                 continue
         out = np.full((ns, len(PFIELDS)), np.nan)
         box = (np.nan, np.nan, np.inf)
@@ -215,7 +282,7 @@ def compact_index(repo: Repository, message: str = "Compact index") -> dict | No
             unavailable.append((int(rgt_labels[ri]), int(region_labels[gi])))
         else:
             out[: len(path)] = path
-            box = bounding_cap(path[:, 1], path[:, 2])
+            box = track_cap(path, ext)
             built += kind == "built"
             extended += kind == "extended"
         for k, a in enumerate(arrs):
@@ -224,6 +291,8 @@ def compact_index(repo: Repository, message: str = "Compact index") -> dict | No
 
     for ci, ri, gi in slots:
         for name in ("bounds_recent", "track_recent"):
+            # delete_dir matches whole path components ("c/1/0/2" then "/"), so slot
+            # c/1/0/2 never takes c/1/0/20…; each staged chunk holds exactly one slot.
             sync(session.store.delete_dir(f"{GROUP}/{name}/c/{ci}/{ri}/{gi}"))
 
     session.commit(message)

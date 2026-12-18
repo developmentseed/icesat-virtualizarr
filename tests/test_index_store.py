@@ -5,7 +5,9 @@ from zarr.core.sync import sync
 
 from icesat_vz.cube import CubeSpec
 from icesat_vz.granules import Granule, parse_name
-from icesat_vz.index_store import compact_index, create_index, open_index, stage_slot, staged_slots
+from icesat_vz.geometry import bounding_cap
+from icesat_vz.index_store import (SEGMENT_M, compact_index, create_index, open_index, stage_slot,
+                                   staged_slots)
 
 SPEC = CubeSpec(cycles=tuple(range(1, 41)), rgts=(188, 189), regions=(10, 11, 12))
 
@@ -30,6 +32,8 @@ def test_create_index_shapes_and_chunks():
     assert g["bounds_recent"].chunks == (1, 1, 1, 6, 25, 4)
     assert g["track_recent"].shape == (40, 2, 3, 1000, 3)
     assert g["track_box"].shape == (2, 3, 3)
+    assert g["track_extent"].shape == (2, 3, 2) and g["track_extent"].chunks == (1, 3, 2)
+    assert g["track_extent"].dtype == np.int64 and g["track_extent"].fill_value == -1
     assert g["track_segment"].chunks == (1, 3, 1000)
     assert g["bounds"].fill_value == -1
     assert np.isnan(g["track_lon"].fill_value)
@@ -38,7 +42,7 @@ def test_create_index_shapes_and_chunks():
 def test_create_index_stores_no_chunks():
     session = fresh_session()
     create_index(session, SPEC)
-    for name in ("bounds", "bounds_recent", "track_recent", "track_box",
+    for name in ("bounds", "bounds_recent", "track_recent", "track_box", "track_extent",
                  "track_segment", "track_lon", "track_lat"):
         found = keys(session, f"index/{name}")
         assert f"index/{name}/zarr.json" in found
@@ -269,7 +273,9 @@ def test_existing_path_is_extended_with_new_markers():
     np.testing.assert_array_equal(lon[:12], lon0[:12])
     np.testing.assert_array_equal(lat[:12], lat0[:12])
     np.testing.assert_allclose(lat[12:21], 70.1 + 0.02 * np.arange(12, 21), atol=1e-9)
-    assert g["track_box"][0, 1, 2] > r0
+    radius = bounding_cap(lon[:21], lat[:21])[2] + SEGMENT_M * (9_999 - 5_000)   # recomputed, overhang shrank
+    np.testing.assert_allclose(g["track_box"][0, 1, 2], radius)
+    assert radius - SEGMENT_M * 4_999 > r0 - SEGMENT_M * 7_249                  # the path itself reaches further
 
 
 def test_compaction_spanning_blocks_and_rgts():
@@ -315,7 +321,7 @@ def test_query_after_compaction_selects_sampleless_track():
     _stage(repo, 9, _labels(1_000_000, 2), np.full((1000, 3), np.nan))
     compact_index(repo)
     index = open_index(repo.readonly_session("main"))
-    iv, unpathed = track_intervals(index, square(10.0, -40.0, 5))   # anywhere
+    iv, unpathed = track_intervals(index, square(10.0, -40.0, 5), staged=())   # anywhere
     assert unpathed == [(188, 11)]
     hit = select_chunks(index, iv, unpathed)
     assert hit.sel(cycle=9, rgt=188, region=11).values[:, :2].all()
@@ -328,3 +334,46 @@ def test_empty_granule_does_not_mark_track_unavailable():
     r = compact_index(repo)
     assert r["paths_unavailable"] == []
     assert np.isnan(_index(repo)["track_box"][0, 1]).all()
+
+
+def test_compaction_writes_and_only_grows_track_extent():
+    repo = _repo_with_index()
+    _stage(repo, 9, _labels(1_000_000, 3), _samples())             # segments 1,000,000–1,029,999
+    compact_index(repo)
+    np.testing.assert_array_equal(_index(repo)["track_extent"][0, 1], [1_000_000, 1_029_999])
+    _stage(repo, 10, _labels(990_000, 2), _samples())               # reaches further back
+    compact_index(repo)
+    np.testing.assert_array_equal(_index(repo)["track_extent"][0, 1], [990_000, 1_029_999])
+    _stage(repo, 9, _labels(1_000_000, 1), _samples())              # replaced by a shorter granule
+    compact_index(repo)
+    np.testing.assert_array_equal(_index(repo)["track_extent"][0, 1], [990_000, 1_029_999])
+    assert (_index(repo)["track_extent"][:, [0, 2]] == -1).all()
+
+
+def test_cap_grows_by_overhang():
+    repo = _repo_with_index()
+    _stage(repo, 9, _labels(1_000_000, 3), _samples())             # markers 1,000,000–1,001,000
+    compact_index(repo)
+    g = _index(repo)
+    path = np.column_stack([g[f"track_{f}"][0, 1, :5] for f in ("segment", "lon", "lat")])
+    overhang = 1_029_999 - 1_001_000
+    np.testing.assert_allclose(g["track_box"][0, 1, 2], bounding_cap(path[:, 1], path[:, 2])[2] + SEGMENT_M * overhang)
+
+
+def test_cap_regrown_when_only_extent_grows():
+    repo = _repo_with_index()
+    _stage(repo, 9, _labels(1_000_000, 1), _samples())
+    compact_index(repo)
+    r0 = _index(repo)["track_box"][0, 1, 2]
+    _stage(repo, 10, _labels(1_000_000, 3), _samples())             # same markers, labels 20,000 further
+    r = compact_index(repo)
+    assert (r["paths_built"], r["paths_extended"]) == (0, 0)
+    np.testing.assert_allclose(_index(repo)["track_box"][0, 1, 2], r0 + SEGMENT_M * 20_000)
+
+
+def test_extent_written_for_unavailable_track():
+    repo = _repo_with_index()
+    _stage(repo, 9, _labels(1_000_000, 2), np.full((1000, 3), np.nan))
+    assert compact_index(repo)["paths_unavailable"] == [(188, 11)]
+    np.testing.assert_array_equal(_index(repo)["track_extent"][0, 1], [1_000_000, 1_019_999])
+    assert np.isposinf(_index(repo)["track_box"][0, 1, 2])

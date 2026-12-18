@@ -6,7 +6,8 @@ A query is a polygon, given as a lon/lat ring, and an optional time window:
    (``track_box`` against the polygon's bounding cap) picks candidate (rgt, region)
    paths; only those are loaded, then projected with the polygon to a local
    azimuthal-equidistant map centred on the polygon's cap. Staged slots extend their
-   track's path (and cap) with their staged samples, merged as compaction will.
+   track's path (and cap) with their staged samples, merged as compaction will, and
+   its segment extent with their labels.
    Tracks with no usable path (unavailable, or a staged merge that overflows) are
    returned as ``unpathed``: every one of their chunks is a candidate.
 2. ``select_chunks``: integer comparisons on chunk labels, with staged slots
@@ -29,11 +30,12 @@ from matplotlib.path import Path
 
 from .cube import ALONG_TRACK, BEAM_SLOT_DIMS, CHUNK
 from .geometry import LocalMap, bounding_cap, caps_overlap, distance_to_ring
-from .index_store import CAPS, merge_path
+from .index_store import CAPS, SEGMENT_M, grow_extent, label_extent, marker_spans, merge_path, track_cap
 from .labels import FILL, TRACK_SPACING
 
 BUFFER_M = 7_500
-HALF_SPACING_M = TRACK_SPACING * 20 / 2
+HALF_SPACING_M = TRACK_SPACING * SEGMENT_M / 2
+EARTH_R = 6_371_000.0
 
 
 def _polygon_frame(polygon: np.ndarray) -> tuple[tuple[float, float, float], LocalMap, np.ndarray]:
@@ -58,6 +60,15 @@ def _load_labels(index: xr.Dataset, rgt_idx) -> tuple[np.ndarray, np.ndarray]:
     """``(bounds, bounds_recent)`` for the given RGT positions only."""
     rgt_idx = list(rgt_idx)
     return index.bounds.isel(rgt=rgt_idx).values, index.bounds_recent.isel(rgt=rgt_idx).values
+
+
+def _extents(index: xr.Dataset, staged) -> np.ndarray:
+    """``track_extent`` ``(rgt, region, 2)`` grown by the labels of the ``staged`` slots (one chunk each)."""
+    extent = index.track_extent.values.copy()
+    for ci, ri, gi in staged:
+        recent = index.bounds_recent.isel(cycle=int(ci), rgt=int(ri), region=int(gi)).values
+        extent[ri, gi] = grow_extent(extent[ri, gi], label_extent(recent))
+    return extent
 
 
 def _effective_paths(index: xr.Dataset, staged, unavailable: np.ndarray) -> tuple[dict, list]:
@@ -88,34 +99,47 @@ def _effective_paths(index: xr.Dataset, staged, unavailable: np.ndarray) -> tupl
     return paths, unpathed
 
 
-def _intervals(seg, lon, lat, local: LocalMap, ring: np.ndarray, reach: float) -> list[tuple[int, int]]:
-    """``[(first, last)]`` segment intervals of one path's markers inside or within ``reach`` of ``ring``."""
+def _intervals(seg, lon, lat, extent, local: LocalMap, ring: np.ndarray, buffer_m: float) -> list[tuple[int, int]]:
+    """``[(first, last)]`` segment intervals of one path whose markers are inside or near ``ring``.
+
+    Marker *i* is a hit when it lies inside the polygon or within ``buffer_m`` +
+    ``SEGMENT_M`` × ``span[i]`` of its edge (``index_store.marker_spans``: the arc the
+    marker answers for, at least half a spacing, more next to a gap or an overhang). A
+    run of hits gives the interval from the segment before its first marker (neighbour
+    or extent start) to the one after its last (neighbour or extent end).
+    """
     ok = np.isfinite(seg) & np.isfinite(lon) & np.isfinite(lat)
     if not ok.any():
         return []
     seg = seg[ok].astype(np.int64)
+    lo, hi, span = marker_spans(seg, extent)
     x, y = local.forward(lon[ok], lat[ok])
     x, y = np.asarray(x), np.asarray(y)
+    # Map distances overstate true ones by at most the aeqd scale ρ/sin ρ at the farther
+    # end of the straight map segment (map radius is convex along it, so its ends bound it).
+    rho = np.maximum(np.hypot(x, y), np.hypot(ring[:, 0], ring[:, 1]).max()) / EARTH_R
+    scale = np.where(rho > 0, rho / np.sin(np.minimum(rho, np.pi / 2)), 1.0)
     hit = Path(ring).contains_points(np.column_stack([x, y]))
-    hit |= distance_to_ring(x, y, ring) <= reach
+    hit |= distance_to_ring(x, y, ring) <= (buffer_m + SEGMENT_M * span) * scale
     # contiguous runs of hit markers → intervals (a track may cross a polygon more than once)
     edges = np.flatnonzero(np.diff(np.r_[0, hit.astype(int), 0]))
-    return [(int(seg[s]) - TRACK_SPACING, int(seg[e]) + TRACK_SPACING) for s, e in zip(edges[::2], edges[1::2] - 1)]
+    return [(int(lo[s]), int(hi[e])) for s, e in zip(edges[::2], edges[1::2] - 1)]
 
 
-def track_intervals(index: xr.Dataset, polygon: np.ndarray, staged=(),
+def track_intervals(index: xr.Dataset, polygon: np.ndarray, *, staged,
                     buffer_m: float = BUFFER_M) -> tuple[pd.DataFrame, list[tuple[int, int]]]:
     """Stage 1: segment_id intervals per RGT whose buffered path passes through ``polygon``.
 
-    ``polygon`` is a lon/lat ring ``(n, 2)``. ``staged`` lists staged slot indices
-    ``(ci, ri, gi)``, as ``index_store.staged_slots(session)`` returns them (a key
-    listing); the default means nothing is staged.
+    ``polygon`` is a lon/lat ring ``(n, 2)``. ``staged`` (required) lists staged slot
+    indices ``(ci, ri, gi)``, as ``index_store.staged_slots(session)`` returns them (a
+    key listing); pass ``()`` only when nothing can be staged.
 
     Each (rgt, region) is tested on its effective path: the compacted path plus, for
     tracks touched by ``staged``, the markers of their staged ``track_recent`` samples,
-    merged by ``index_store.merge_path`` exactly as compaction will. Those tracks get
-    their cap recomputed from the effective path, so a staged extension outside the
-    stored ``track_box`` is still found, and a never-compacted track gets intervals
+    merged by ``index_store.merge_path`` exactly as compaction will, and on its
+    effective extent: ``track_extent`` grown by the staged slots' labels. Those tracks
+    get their cap recomputed (``index_store.track_cap``), so a staged extension outside
+    the stored ``track_box`` is still found, and a never-compacted track gets intervals
     from its staged samples.
 
     Returns ``(intervals, unpathed)``: intervals has columns ``rgt``, ``first``,
@@ -124,31 +148,37 @@ def track_intervals(index: xr.Dataset, polygon: np.ndarray, staged=(),
     alone) and staged tracks whose merge overflows ``n_samples`` or has no marker.
 
     Why nothing is missed: ``buffer_m`` must cover the farthest beam from the RGT
-    (3.4 km pointed at it, up to 7.04 km off-pointed). A beam point inside the polygon
-    is then within ``buffer_m`` of its RGT position, which is within half the marker
-    spacing (2.5 km) of a marker, so that marker's true distance to the polygon is at
-    most ``buffer_m`` + 2.5 km = ``reach``; the ±TRACK_SPACING padding of each run
-    covers segments past its end markers (up to the next marker, including the up to
-    249 segments beyond a path's first or last marker). Markers are tested in the local
-    azimuthal-equidistant map, whose scale factors are ≥ 1 (radial exactly 1,
-    tangential ≈ ρ/sin ρ, ≈ 1.0004 at 300 km), so map distance may exceed true distance
-    by that factor: ~4 m at 10 km, absorbed by the 0.46 km between 7.04 km and the
-    7.5 km buffer for polygons up to a few hundred km (the documented scope). The
-    converse (map distance ≤ reach ⇒ true distance ≤ reach, since scale ≥ 1) makes the
-    cap test with margin ``reach`` keep every track that can produce a hit.
+    (3.4 km pointed at it, up to 7.04 km off-pointed). Markers exist only where a
+    centre beam had data, but every chunk label lies inside the track's extent
+    ``[first, last]``, and every segment ``s`` of the extent is answered for by one
+    marker ``i`` (``marker_spans``): ``|s − seg_i| ≤ span_i`` segments, where ``span_i``
+    covers half the gap to each neighbour, or the whole overhang to the extent end for
+    the end markers (at least half the 250-segment spacing). The RGT's arc from segment
+    ``s`` to the marker is ``SEGMENT_M × |s − seg_i|`` long, and arc length ≥ geodesic
+    distance, so a beam point inside the polygon at segment ``s`` puts marker ``i``
+    within ``buffer_m + SEGMENT_M × span_i`` of the polygon: a hit. The hit's interval
+    runs to its neighbouring markers (or the extent ends), which contains ``s``. The
+    test runs in the local azimuthal-equidistant map, whose scale factors are ≥ 1
+    (radial exactly 1, tangential ≈ ρ/sin ρ), so map distance may exceed true distance:
+    the threshold is multiplied by that factor at the farther of the marker and the
+    polygon. The converse (map distance ≥ true distance) and caps grown by
+    ``SEGMENT_M`` × the largest span (``track_cap``) make the cap test with margin
+    ``buffer_m`` + half a spacing keep every track that can produce a hit.
 
-    Reads: all of ``track_box`` (one small chunk per RGT); the path arrays of cap
-    candidates; path and ``track_recent`` of staged slots. No label arrays.
+    Reads: all of ``track_box`` and ``track_extent`` (one small chunk per RGT each); the
+    path arrays of cap candidates; path, ``track_recent`` and ``bounds_recent`` of staged
+    slots. No other label arrays.
     """
     cap, local, ring = _polygon_frame(polygon)
     reach = buffer_m + HALF_SPACING_M
     box = index.track_box.values  # (rgt, region, cap)
     clon, clat, rad = (box[..., CAPS.index(k)].copy() for k in CAPS)
     unavailable = np.isposinf(rad)
+    extent = _extents(index, staged)
 
     staged_paths, staged_unpathed = _effective_paths(index, staged, unavailable)
     for (ri, gi), path in staged_paths.items():
-        clon[ri, gi], clat[ri, gi], rad[ri, gi] = bounding_cap(path[:, 1], path[:, 2])
+        clon[ri, gi], clat[ri, gi], rad[ri, gi] = track_cap(path, extent[ri, gi])
     candidate = caps_overlap((clon, clat, rad), cap, reach)  # NaN centre → False
 
     rgt_labels = index.rgt.values
@@ -156,14 +186,16 @@ def track_intervals(index: xr.Dataset, polygon: np.ndarray, staged=(),
     found: list[tuple[int, int, int]] = []  # (ri, first, last)
     for (ri, gi), path in staged_paths.items():
         if candidate[ri, gi]:
-            found += [(ri, a, b) for a, b in _intervals(path[:, 0], path[:, 1], path[:, 2], local, ring, reach)]
+            found += [(ri, a, b) for a, b in
+                      _intervals(path[:, 0], path[:, 1], path[:, 2], extent[ri, gi], local, ring, buffer_m)]
         candidate[ri, gi] = False  # already handled from its effective path
     c_rgts = np.flatnonzero(candidate.any(axis=1))
     if c_rgts.size:
         segs, lons, lats = _load_paths(index, c_rgts)
         for a, ri in enumerate(c_rgts):
             for gi in np.flatnonzero(candidate[ri]):
-                found += [(ri, f, l) for f, l in _intervals(segs[a, gi], lons[a, gi], lats[a, gi], local, ring, reach)]
+                found += [(ri, f, l) for f, l in
+                          _intervals(segs[a, gi], lons[a, gi], lats[a, gi], extent[ri, gi], local, ring, buffer_m)]
     rows = [dict(rgt=int(rgt_labels[ri]), first=f, last=l) for ri, f, l in sorted(found)]
     unpathed_idx = sorted({*zip(*np.nonzero(unavailable)), *staged_unpathed})
     unpathed = [(int(rgt_labels[ri]), int(region_labels[gi])) for ri, gi in unpathed_idx]
